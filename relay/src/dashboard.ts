@@ -48,12 +48,23 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
     --live: #2ec27e;
     --dead: #6b7280;
   }
+  html.light {
+    --bg: #ffffff;
+    --panel: #f5f5f5;
+    --border: #e5e7eb;
+    --text: #1f2937;
+    --muted: #6b7280;
+    --accent: #2563eb;
+    --live: #10b981;
+    --dead: #9ca3af;
+  }
   * { box-sizing: border-box; }
   body {
     margin: 0;
     font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     background: var(--bg);
     color: var(--text);
+    transition: background-color 0.2s, color 0.2s;
   }
   header {
     display: flex;
@@ -71,6 +82,19 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
     border-radius: 999px;
     border: 1px solid var(--border);
     color: var(--muted);
+  }
+  .theme-toggle {
+    background: none;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 4px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+    transition: background-color 0.2s;
+  }
+  .theme-toggle:hover {
+    background: var(--panel);
   }
   main { padding: 24px; max-width: 1100px; }
   section { margin-bottom: 36px; }
@@ -94,6 +118,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
   <h1>railgate</h1>
   <span class="domain" id="domain"></span>
   <span class="spacer"></span>
+  <button class="theme-toggle" id="theme-toggle" title="Toggle light/dark mode">☀️</button>
   <span class="badge" id="mode"></span>
   <span class="badge" id="storage"></span>
 </header>
@@ -181,6 +206,34 @@ function render(data) {
     : "<tr><td colspan='7' class='empty'>No history yet.</td></tr>";
 }
 
+function initTheme() {
+  const saved = localStorage.getItem("railgate-theme");
+  const isDark = saved === "dark" || (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  if (!isDark) {
+    document.documentElement.classList.add("light");
+  }
+  updateThemeButton();
+}
+
+function updateThemeButton() {
+  const isLight = document.documentElement.classList.contains("light");
+  $("theme-toggle").textContent = isLight ? "🌙" : "☀️";
+}
+
+function toggleTheme() {
+  const isLight = document.documentElement.classList.contains("light");
+  if (isLight) {
+    document.documentElement.classList.remove("light");
+    localStorage.setItem("railgate-theme", "dark");
+  } else {
+    document.documentElement.classList.add("light");
+    localStorage.setItem("railgate-theme", "light");
+  }
+  updateThemeButton();
+}
+
+$("theme-toggle").addEventListener("click", toggleTheme);
+
 async function poll() {
   try {
     const res = await fetch("/_railgate/api/tunnels", { cache: "no-store" });
@@ -188,9 +241,11 @@ async function poll() {
   } catch (e) { /* transient — retry on next tick */ }
 }
 
+initTheme();
 poll();
 setInterval(poll, 3000);
 </script>
 </body>
 </html>
 `;
+
