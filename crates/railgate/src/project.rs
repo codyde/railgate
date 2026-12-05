@@ -31,6 +31,22 @@ pub struct Project {
     pub relay: Option<String>,
     #[serde(default)]
     pub tunnels: BTreeMap<String, Entry>,
+    /// Optional local forward proxy run alongside the tunnels.
+    #[serde(default)]
+    pub proxy: Option<ProjectProxy>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectProxy {
+    #[serde(default)]
+    pub socks5: Option<String>,
+    #[serde(default)]
+    pub http: Option<String>,
+    #[serde(default)]
+    pub auth: Option<String>,
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -51,6 +67,15 @@ pub struct Entry {
     pub remote_port: Option<u16>,
     #[serde(default)]
     pub host_header: Option<String>,
+    /// `user:password` visitor protection for http tunnels.
+    #[serde(default)]
+    pub basic_auth: Option<String>,
+    /// Visitor IP/CIDR allowlist for http and tcp tunnels.
+    #[serde(default)]
+    pub allow_ips: Vec<String>,
+    /// Serve the local traffic inspector for this HTTP tunnel.
+    #[serde(default)]
+    pub inspect: bool,
 }
 
 /// A validated tunnel from the project file.
@@ -61,11 +86,15 @@ pub enum ParsedTunnel {
         target: String,
         subdomain: Option<String>,
         host_header: Option<String>,
+        basic_auth: Option<String>,
+        allow_ips: Vec<String>,
+        inspect: bool,
     },
     Tcp {
         name: String,
         target: String,
         remote_port: Option<u16>,
+        allow_ips: Vec<String>,
     },
     Connect {
         name: String,
@@ -83,16 +112,16 @@ pub fn load(path: &Path) -> Result<Project> {
 pub fn parse(raw: &str) -> Result<Project> {
     let project: Project =
         serde_yaml::from_str(raw).context("could not parse YAML project file")?;
-    if project.tunnels.is_empty() {
-        bail!("project file has no tunnels (add a `tunnels:` map)");
+    if project.tunnels.is_empty() && project.proxy.is_none() {
+        bail!("project file has no tunnels and no `proxy:` block");
     }
     Ok(project)
 }
 
 /// Validate the whole file, returning tunnels in file order.
 pub fn validate(project: &Project) -> Result<Vec<ParsedTunnel>> {
-    if project.tunnels.is_empty() {
-        bail!("project file has no tunnels (add a `tunnels:` map)");
+    if project.tunnels.is_empty() && project.proxy.is_none() {
+        bail!("project file has no tunnels and no `proxy:` block");
     }
     let mut tunnels = Vec::with_capacity(project.tunnels.len());
     for (name, entry) in &project.tunnels {
@@ -125,6 +154,9 @@ fn validate_entry(name: &str, entry: &Entry) -> Result<ParsedTunnel> {
                         target,
                         subdomain: entry.subdomain.clone().filter(|s| !s.is_empty()),
                         host_header: entry.host_header.clone().filter(|s| !s.is_empty()),
+                        basic_auth: entry.basic_auth.clone().filter(|s| !s.is_empty()),
+                        allow_ips: entry.allow_ips.clone(),
+                        inspect: entry.inspect,
                     })
                 }
                 ExposeScheme::Tcp => {
@@ -134,6 +166,12 @@ fn validate_entry(name: &str, entry: &Entry) -> Result<ParsedTunnel> {
                     if entry.host_header.is_some() {
                         bail!("tunnel {name:?}: `host_header` only applies to http tunnels");
                     }
+                    if entry.basic_auth.is_some() {
+                        bail!("tunnel {name:?}: `basic_auth` only applies to http tunnels");
+                    }
+                    if entry.inspect {
+                        bail!("tunnel {name:?}: `inspect` only applies to http tunnels");
+                    }
                     if entry.remote_port == Some(0) {
                         bail!("tunnel {name:?}: `remote_port` must be greater than zero");
                     }
@@ -141,6 +179,7 @@ fn validate_entry(name: &str, entry: &Entry) -> Result<ParsedTunnel> {
                         name: name.to_owned(),
                         target,
                         remote_port: entry.remote_port,
+                        allow_ips: entry.allow_ips.clone(),
                     })
                 }
             }
@@ -153,9 +192,12 @@ fn validate_entry(name: &str, entry: &Entry) -> Result<ParsedTunnel> {
             if entry.subdomain.is_some()
                 || entry.remote_port.is_some()
                 || entry.host_header.is_some()
+                || entry.basic_auth.is_some()
+                || !entry.allow_ips.is_empty()
+                || entry.inspect
             {
                 bail!(
-                    "tunnel {name:?}: `subdomain`, `remote_port` and `host_header` do not apply to `connect`"
+                    "tunnel {name:?}: `subdomain`, `remote_port`, `host_header`, `basic_auth`, `allow_ips` and `inspect` do not apply to `connect`"
                 );
             }
             let listen = entry.listen.as_deref().ok_or_else(|| {
@@ -271,6 +313,7 @@ tunnels:
                 name: "db".into(),
                 target: "localhost:5432".into(),
                 remote_port: Some(20001),
+                allow_ips: Vec::new(),
             }
         );
         assert_eq!(
@@ -280,8 +323,49 @@ tunnels:
                 target: "localhost:3000".into(),
                 subdomain: Some("my-app".into()),
                 host_header: Some("localhost:3000".into()),
+                basic_auth: None,
+                allow_ips: Vec::new(),
+                inspect: false,
             }
         );
+    }
+
+    #[test]
+    fn parses_per_tunnel_access_fields() {
+        let project = parse(
+            r#"
+tunnels:
+  web:
+    expose: "http://localhost:3000"
+    basic_auth: "user:pass"
+    allow_ips: ["203.0.113.0/24", "10.0.0.0/8"]
+  db:
+    expose: "tcp://localhost:5432"
+    allow_ips: ["10.0.0.0/8"]
+"#,
+        )
+        .unwrap();
+        let tunnels = validate(&project).unwrap();
+        match &tunnels[0] {
+            ParsedTunnel::Tcp { allow_ips, .. } => {
+                assert_eq!(allow_ips, &vec!["10.0.0.0/8".to_string()]);
+            }
+            other => panic!("unexpected tunnel: {other:?}"),
+        }
+        match &tunnels[1] {
+            ParsedTunnel::Http {
+                basic_auth,
+                allow_ips,
+                ..
+            } => {
+                assert_eq!(basic_auth.as_deref(), Some("user:pass"));
+                assert_eq!(
+                    allow_ips,
+                    &vec!["203.0.113.0/24".to_string(), "10.0.0.0/8".to_string()]
+                );
+            }
+            other => panic!("unexpected tunnel: {other:?}"),
+        }
     }
 
     #[test]
@@ -345,6 +429,57 @@ tunnels:
             .unwrap_err()
             .to_string()
             .contains("subdomain"));
+    }
+
+    #[test]
+    fn parses_proxy_block() {
+        let project = parse(
+            r#"
+proxy:
+  socks5: 127.0.0.1:1080
+  http: 127.0.0.1:8080
+  auth: "user:pass"
+  allow_lan: false
+"#,
+        )
+        .unwrap();
+        let proxy = project.proxy.as_ref().unwrap();
+        assert_eq!(proxy.socks5.as_deref(), Some("127.0.0.1:1080"));
+        assert_eq!(proxy.http.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(proxy.auth.as_deref(), Some("user:pass"));
+        assert!(!proxy.allow_lan);
+        assert!(validate(&project).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inspect_only_applies_to_http_tunnels() {
+        let project = parse(
+            r#"
+tunnels:
+  web:
+    expose: "http://localhost:3000"
+    inspect: true
+"#,
+        )
+        .unwrap();
+        match &validate(&project).unwrap()[0] {
+            ParsedTunnel::Http { inspect, .. } => assert!(*inspect),
+            other => panic!("unexpected tunnel: {other:?}"),
+        }
+
+        let project = parse(
+            r#"
+tunnels:
+  db:
+    expose: "tcp://localhost:5432"
+    inspect: true
+"#,
+        )
+        .unwrap();
+        assert!(validate(&project)
+            .unwrap_err()
+            .to_string()
+            .contains("inspect"));
     }
 
     #[test]

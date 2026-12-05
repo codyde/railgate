@@ -8,7 +8,10 @@ use railgate_proto::{Mux, RelayControl};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{AccessPolicy, Principal, TokenSet};
 use crate::config::RelayConfig;
+use crate::metrics::Metrics;
+use crate::peers::PeerRegistry;
 use crate::pool::Pool;
 use crate::store::{now_ms, StoreHandle};
 
@@ -46,6 +49,10 @@ pub(crate) struct Tunnel {
     pub(crate) client_ip: Option<String>,
     /// Public `host:port` for TCP tunnels.
     pub(crate) tcp_addr: Option<String>,
+    /// Visitor protection requested by the client.
+    pub(crate) access: Arc<AccessPolicy>,
+    /// Name of the relay token that registered this tunnel (never the token).
+    pub(crate) token_name: String,
     pub(crate) pool: Arc<Pool>,
     pub(crate) record_id: i64,
     pub(crate) created_at: i64,
@@ -82,6 +89,7 @@ pub(crate) struct Session {
     pub(crate) control_tx: mpsc::Sender<RelayControl>,
     pub(crate) tunnels: std::sync::Mutex<Vec<Arc<Tunnel>>>,
     pub(crate) peer: Option<String>,
+    pub(crate) principal: Arc<Principal>,
     pub(crate) alive: AtomicBool,
     pub(crate) cancel: CancellationToken,
 }
@@ -99,6 +107,9 @@ pub(crate) struct RelayState {
     pub(crate) tunnels: RwLock<HashMap<String, Arc<Tunnel>>>,
     pub(crate) sessions: std::sync::Mutex<HashMap<u64, Weak<Session>>>,
     pub(crate) store: StoreHandle,
+    pub(crate) tokens: TokenSet,
+    pub(crate) peers: Option<Arc<PeerRegistry>>,
+    pub(crate) metrics: Arc<Metrics>,
     /// Serializes name allocation/insertion across sessions.
     pub(crate) register_lock: Mutex<()>,
     /// Dynamic requests currently in flight, for graceful drain.
@@ -110,12 +121,20 @@ pub(crate) struct RelayState {
 }
 
 impl RelayState {
-    pub(crate) fn new(cfg: RelayConfig, store: StoreHandle) -> Self {
+    pub(crate) fn new(
+        cfg: RelayConfig,
+        store: StoreHandle,
+        tokens: TokenSet,
+        peers: Option<Arc<PeerRegistry>>,
+    ) -> Self {
         Self {
             cfg,
             tunnels: RwLock::new(HashMap::new()),
             sessions: std::sync::Mutex::new(HashMap::new()),
             store,
+            tokens,
+            peers,
+            metrics: Arc::new(Metrics::new()),
             register_lock: Mutex::new(()),
             inflight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -126,6 +145,17 @@ impl RelayState {
 
     pub(crate) fn next_session_id(&self) -> u64 {
         self.next_session_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.tokens.is_open()
+    }
+
+    pub(crate) fn replica_label(&self) -> String {
+        self.peers
+            .as_ref()
+            .map(|peers| peers.local_label())
+            .unwrap_or_else(|| "local".to_string())
     }
 
     pub(crate) fn tunnel(&self, name: &str) -> Option<Arc<Tunnel>> {
@@ -141,6 +171,9 @@ impl RelayState {
 
     /// Remove a tunnel from all maps and persist its close. Idempotent.
     pub(crate) fn retire_tunnel(&self, tunnel: &Arc<Tunnel>, reason: &str) {
+        if let Some(peers) = &self.peers {
+            peers.invalidate(&tunnel.name);
+        }
         let first = !tunnel.closed.swap(true, Ordering::SeqCst);
         tunnel.cancel.cancel();
         tunnel.pool.clear();

@@ -13,11 +13,14 @@
 pub mod config;
 pub mod store;
 
+mod access;
 mod body;
 mod connect;
 mod dashboard;
 mod forward;
+mod metrics;
 mod path_mode;
+mod peers;
 mod pool;
 mod server;
 mod session;

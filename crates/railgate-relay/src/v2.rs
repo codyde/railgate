@@ -53,6 +53,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{AccessPolicy, Principal, Scope};
 use crate::body::{self, BoxError, RespBody};
 use crate::forward::{self, ForwardRequest};
 use crate::path_mode;
@@ -331,6 +332,7 @@ impl V2Pending {
 
 pub(crate) async fn accept(
     state: SharedState,
+    principal: std::sync::Arc<Principal>,
     headers: HeaderMap,
     on_upgrade: Option<OnUpgrade>,
     peer: SocketAddr,
@@ -357,7 +359,7 @@ pub(crate) async fn accept(
                 let ws =
                     WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
                         .await;
-                run_session(state, ws, Some(client_ip)).await;
+                run_session(state, principal, ws, Some(client_ip)).await;
             }
             Err(err) => {
                 tracing::debug!(error = %err, "v2 websocket upgrade failed");
@@ -375,10 +377,15 @@ pub(crate) async fn accept(
         .expect("101 response")
 }
 
-async fn run_session<S>(state: SharedState, ws: WebSocketStream<S>, client_ip: Option<String>)
-where
+async fn run_session<S>(
+    state: SharedState,
+    principal: std::sync::Arc<Principal>,
+    ws: WebSocketStream<S>,
+    client_ip: Option<String>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let _session_guard = state.metrics.session(crate::metrics::Protocol::V2);
     let (sink, mut stream) = ws.split();
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Ctl>();
     let (frame_tx, frame_rx) = mpsc::channel::<V2Frame>(WRITER_QUEUE);
@@ -448,6 +455,7 @@ where
                                 }
                                 match register(
                                     &state,
+                                    &principal,
                                     &conn,
                                     subdomain,
                                     protocol_version,
@@ -619,6 +627,7 @@ enum RegisterError {
 
 async fn register(
     state: &SharedState,
+    principal: &Principal,
     conn: &Arc<V2Conn>,
     subdomain: Option<String>,
     protocol_version: Option<u32>,
@@ -641,6 +650,20 @@ async fn register(
         return Err(RegisterError::Soft(format!(
             "Subdomain \"{DASHBOARD_SUBDOMAIN}\" is reserved for the relay dashboard"
         )));
+    }
+    if !principal.allows(Scope::Http) {
+        return Err(RegisterError::Soft(format!(
+            "token \"{}\" is not allowed to register an http tunnel",
+            principal.name
+        )));
+    }
+    if let Some(name) = &requested {
+        if !principal.allows_name(name) {
+            return Err(RegisterError::Soft(format!(
+                "token \"{}\" may not claim the name \"{name}\"",
+                principal.name
+            )));
+        }
     }
 
     // Serialize name allocation with v3 registrations.
@@ -673,14 +696,44 @@ async fn register(
         }
     }
 
+    if let Some(name) = &requested {
+        match crate::peers::check_name(state, name, force).await {
+            crate::peers::PeerNameCheck::Clear => {}
+            crate::peers::PeerNameCheck::Evicted => {}
+            crate::peers::PeerNameCheck::Conflict(message)
+            | crate::peers::PeerNameCheck::EvictionFailed(message) => {
+                return Err(RegisterError::Soft(message));
+            }
+        }
+    }
+
     let name = match requested.take() {
         Some(name) => name,
-        None => loop {
-            let candidate = format!("{:08x}", rand::random::<u32>());
-            if state.tunnel(&candidate).is_none() {
-                break candidate;
+        None => {
+            let mut chosen = None;
+            for _ in 0..200 {
+                let Some(candidate) = principal.auto_name() else {
+                    break;
+                };
+                if candidate == DASHBOARD_SUBDOMAIN || state.tunnel(&candidate).is_some() {
+                    continue;
+                }
+                match crate::peers::check_name(state, &candidate, false).await {
+                    crate::peers::PeerNameCheck::Clear | crate::peers::PeerNameCheck::Evicted => {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    crate::peers::PeerNameCheck::Conflict(_)
+                    | crate::peers::PeerNameCheck::EvictionFailed(_) => continue,
+                }
             }
-        },
+            chosen.ok_or_else(|| {
+                RegisterError::Soft(format!(
+                    "token \"{}\" cannot be auto-assigned a name matching its patterns; request an explicit subdomain",
+                    principal.name
+                ))
+            })?
+        }
     };
 
     let created_at = now_ms();
@@ -729,6 +782,8 @@ async fn register(
         session: Weak::new(),
         client_ip,
         tcp_addr: None,
+        access: Arc::new(AccessPolicy::default()),
+        token_name: principal.name.clone(),
         pool: Arc::new(Pool::new()),
         record_id,
         created_at,
@@ -745,6 +800,9 @@ async fn register(
         .write()
         .unwrap()
         .insert(name.clone(), tunnel.clone());
+    if let Some(peers) = &state.peers {
+        peers.invalidate(&name);
+    }
 
     let url = format!(
         "{}://{}.{}",
@@ -950,6 +1008,25 @@ pub(crate) async fn forward(
         path_prefix,
     } = req;
 
+    let started = std::time::Instant::now();
+    let metrics = state.metrics.clone();
+    let access_log = if state.cfg.access_log_json {
+        Some(V2AccessLog {
+            tunnel: tunnel.name.clone(),
+            method: method.as_str().to_string(),
+            path: path.clone(),
+            client_ip: peer.map(|addr| addr.ip().to_string()),
+            replica: state.replica_label(),
+        })
+    } else {
+        None
+    };
+    let bytes_in = headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+
     if let Some(upgrade) = on_upgrade {
         return upgrade_visitor(state, tunnel, conn, path, headers, upgrade).await;
     }
@@ -1053,6 +1130,13 @@ pub(crate) async fn forward(
         pending: pending.clone(),
         conn,
         html: html_prefix.map(path_mode::HtmlRewrite::new),
+        started,
+        status: status.as_u16(),
+        bytes_in,
+        bytes_out: 0,
+        done: false,
+        metrics,
+        access_log,
         _pending: pending_guard,
         _inflight: inflight,
         _pump: pump,
@@ -1125,9 +1209,52 @@ struct V2Body {
     conn: Arc<V2Conn>,
     /// Streaming path-mode HTML rewriter, when this response is HTML.
     html: Option<path_mode::HtmlRewrite>,
+    started: std::time::Instant,
+    status: u16,
+    bytes_in: u64,
+    bytes_out: u64,
+    done: bool,
+    metrics: Arc<crate::metrics::Metrics>,
+    access_log: Option<V2AccessLog>,
     _pending: PendingGuard,
     _inflight: InflightGuard,
     _pump: tokio::task::JoinHandle<()>,
+}
+
+struct V2AccessLog {
+    tunnel: String,
+    method: String,
+    path: String,
+    client_ip: Option<String>,
+    replica: String,
+}
+
+impl V2Body {
+    fn complete(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let duration = self.started.elapsed().as_secs_f64();
+        self.metrics
+            .record_http(self.status, duration, self.bytes_in, self.bytes_out);
+        if let Some(context) = &self.access_log {
+            println!(
+                "{}",
+                crate::metrics::access_log_json(
+                    &context.tunnel,
+                    &context.method,
+                    &context.path,
+                    self.status,
+                    duration * 1000.0,
+                    self.bytes_in,
+                    self.bytes_out,
+                    context.client_ip.as_deref(),
+                    &context.replica,
+                )
+            );
+        }
+    }
 }
 
 impl Drop for V2Body {
@@ -1140,6 +1267,13 @@ impl Drop for V2Body {
             .unwrap_or(true);
         if !finished {
             self.pending.client_gone();
+        }
+        if !self.done {
+            self.metrics.record_http_error(
+                self.started.elapsed().as_secs_f64(),
+                self.bytes_in,
+                self.bytes_out,
+            );
         }
     }
 }
@@ -1195,17 +1329,21 @@ impl Body for V2Body {
                         // the next upstream chunk.
                         continue;
                     }
+                    this.bytes_out += rewritten.len() as u64;
                     return Poll::Ready(Some(Ok(Frame::data(rewritten))));
                 }
+                this.bytes_out += next.len() as u64;
                 return Poll::Ready(Some(Ok(Frame::data(next))));
             }
 
             if finished {
                 if let Some(html) = this.html.as_mut() {
                     if let Some(tail) = html.finish() {
+                        this.bytes_out += tail.len() as u64;
                         return Poll::Ready(Some(Ok(Frame::data(tail))));
                     }
                 }
+                this.complete();
                 return Poll::Ready(None);
             }
         }

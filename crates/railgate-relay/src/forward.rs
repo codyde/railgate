@@ -67,8 +67,23 @@ pub(crate) async fn forward(
     tunnel: Arc<Tunnel>,
     mut req: ForwardRequest,
 ) -> Response<RespBody> {
+    // Single visitor-protection gate for every HTTP/WebSocket request.
+    if let Some(response) = tunnel.access.check_http(
+        &req.headers,
+        req.peer,
+        state.cfg.trusted_proxy,
+        &state.metrics,
+    ) {
+        return response;
+    }
+
     let started = Instant::now();
     let method_str = req.method.to_string();
+    let metrics = state.metrics.clone();
+    let access_log = state.cfg.access_log_json.then(|| body::AccessLogContext {
+        client_ip: req.peer.map(|peer| peer.ip().to_string()),
+        replica: state.replica_label(),
+    });
     let is_upgrade = req.headers.contains_key(UPGRADE);
     let inflight = state.begin_request();
     let pending = PendingGuard::new(tunnel.clone());
@@ -237,6 +252,8 @@ pub(crate) async fn forward(
         started,
         bytes_in,
         control: tunnel.control_tx.clone(),
+        metrics,
+        access_log,
         _pending: pending,
         checkin: Some(PoolCheckin::new(tunnel.pool(), sender)),
         _inflight: inflight,

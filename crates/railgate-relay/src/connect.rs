@@ -14,19 +14,24 @@ use railgate_proto::{read_frame, write_frame, ConnectReply, MuxIncoming, StreamO
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
+use crate::access::{self, Principal};
 use crate::state::SharedState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DISABLED_MESSAGE: &str = "connect is disabled on this relay (set RAILGATE_CONNECT_ALLOW)";
 
 /// Accept and serve client-opened streams for the life of the session.
-pub(crate) async fn drain_incoming(state: SharedState, mut incoming: MuxIncoming) {
+pub(crate) async fn drain_incoming(
+    state: SharedState,
+    principal: std::sync::Arc<Principal>,
+    mut incoming: MuxIncoming,
+) {
     while let Some(mut stream) = incoming.accept().await {
         let state = state.clone();
+        let principal = principal.clone();
         tokio::spawn(async move {
             match read_frame::<_, StreamOpen>(&mut stream).await {
                 Ok(Some(StreamOpen::Connect { target })) => {
-                    handle_connect(state, stream, target).await;
+                    handle_connect(state, principal, stream, target).await;
                 }
                 Ok(Some(_)) | Ok(None) => {
                     let _ = stream.shutdown().await;
@@ -39,13 +44,16 @@ pub(crate) async fn drain_incoming(state: SharedState, mut incoming: MuxIncoming
     }
 }
 
-async fn handle_connect(state: SharedState, mut stream: railgate_proto::MuxStream, target: String) {
-    if state.cfg.connect_allow.is_empty() {
-        reply(&mut stream, false, Some(DISABLED_MESSAGE.to_string())).await;
-        return;
-    }
-
+async fn handle_connect(
+    state: SharedState,
+    principal: std::sync::Arc<Principal>,
+    mut stream: railgate_proto::MuxStream,
+    target: String,
+) {
     if split_host_port(&target).is_none() {
+        state
+            .metrics
+            .connect_result(crate::metrics::ConnectResult::Error);
         reply(
             &mut stream,
             false,
@@ -55,20 +63,19 @@ async fn handle_connect(state: SharedState, mut stream: railgate_proto::MuxStrea
         return;
     }
 
-    if !allowed(&state.cfg.connect_allow, &target) {
-        reply(
-            &mut stream,
-            false,
-            Some(format!(
-                "target \"{target}\" is not allowed by RAILGATE_CONNECT_ALLOW"
-            )),
-        )
-        .await;
+    if let Err(message) = access::connect_allowed(&state.cfg, &principal, &target) {
+        state
+            .metrics
+            .connect_result(crate::metrics::ConnectResult::Denied);
+        reply(&mut stream, false, Some(message)).await;
         return;
     }
 
     match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
         Ok(Ok(mut socket)) => {
+            state
+                .metrics
+                .connect_result(crate::metrics::ConnectResult::Ok);
             let _ = socket.set_nodelay(true);
             if !reply(&mut stream, true, None).await {
                 return;
@@ -77,6 +84,9 @@ async fn handle_connect(state: SharedState, mut stream: railgate_proto::MuxStrea
             let _ = stream.shutdown().await;
         }
         Ok(Err(err)) => {
+            state
+                .metrics
+                .connect_result(crate::metrics::ConnectResult::Error);
             reply(
                 &mut stream,
                 false,
@@ -85,6 +95,9 @@ async fn handle_connect(state: SharedState, mut stream: railgate_proto::MuxStrea
             .await;
         }
         Err(_) => {
+            state
+                .metrics
+                .connect_result(crate::metrics::ConnectResult::Error);
             reply(
                 &mut stream,
                 false,

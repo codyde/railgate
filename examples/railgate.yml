@@ -9,6 +9,14 @@
 
 relay: default
 
+# Optional local forward proxy (SOCKS5 + HTTP) that egresses through the relay.
+# The relay's RAILGATE_CONNECT_ALLOW and scoped-token connect_allow still apply.
+# proxy:
+#   socks5: 127.0.0.1:1080
+#   http: 127.0.0.1:8080
+#   auth: "user:pass"       # SOCKS5 user/pass; omit for no-auth
+#   allow_lan: false        # required for non-loopback binds
+
 tunnels:
   # Public HTTP: https://app.<base-domain> (or a /_t/app/ path URL when the
   # relay has no wildcard certificate).
@@ -16,6 +24,12 @@ tunnels:
     expose: "http://localhost:3000"
     subdomain: app
     host_header: localhost:3000
+    # Local traffic inspector (http://127.0.0.1:4040), shared by every
+    # tunnel marked `inspect: true` in this file.
+    inspect: true
+    # Optional visitor protection:
+    # basic_auth: "user:pass"
+    # allow_ips: ["203.0.113.0/24"]
 
   # A second HTTP service. https:// is accepted and means the same thing as
   # http:// here: the relay always speaks plain HTTP to the local target.
@@ -27,6 +41,7 @@ tunnels:
   postgres:
     expose: "tcp://localhost:5432"
     remote_port: 20001
+    # allow_ips: ["10.0.0.0/8"]
 
   redis:
     expose: "tcp://127.0.0.1:6379"

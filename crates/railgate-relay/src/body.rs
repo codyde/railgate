@@ -114,6 +114,13 @@ impl Body for LimitedBody {
     }
 }
 
+/// Access-log-only context. Built only when `RAILGATE_ACCESS_LOG=json`, so the
+/// default request path performs no logging-related allocation.
+pub(crate) struct AccessLogContext {
+    pub client_ip: Option<String>,
+    pub replica: String,
+}
+
 /// Everything needed to finish an exchange once the response body ends.
 pub(crate) struct BodyFinish {
     pub tunnel: String,
@@ -123,6 +130,8 @@ pub(crate) struct BodyFinish {
     pub started: Instant,
     pub bytes_in: Arc<AtomicU64>,
     pub control: mpsc::Sender<RelayControl>,
+    pub metrics: Arc<crate::metrics::Metrics>,
+    pub access_log: Option<AccessLogContext>,
     pub _pending: PendingGuard,
     pub checkin: Option<PoolCheckin>,
     pub _inflight: crate::state::InflightGuard,
@@ -133,19 +142,48 @@ impl BodyFinish {
         if let Some(checkin) = self.checkin {
             checkin.checkin();
         }
+        let duration = self.started.elapsed().as_secs_f64();
+        let bytes_in = self.bytes_in.load(Ordering::Relaxed);
+        self.metrics
+            .record_http(self.status, duration, bytes_in, bytes_out);
+        if let Some(context) = &self.access_log {
+            println!(
+                "{}",
+                crate::metrics::access_log_json(
+                    &self.tunnel,
+                    &self.method,
+                    &self.path,
+                    self.status,
+                    duration * 1000.0,
+                    bytes_in,
+                    bytes_out,
+                    context.client_ip.as_deref(),
+                    &context.replica,
+                )
+            );
+        }
         let log = RequestLog {
             tunnel: self.tunnel,
             method: self.method,
             path: self.path,
             status: self.status,
-            duration_ms: self.started.elapsed().as_secs_f64() * 1000.0,
-            bytes_in: self.bytes_in.load(Ordering::Relaxed),
+            duration_ms: duration * 1000.0,
+            bytes_in,
             bytes_out,
         };
         // Logs are advisory: drop them rather than stalling a body stream when
         // the control channel is full.
         let _ = self.control.try_send(RelayControl::RequestLog(log));
         // `pending` drops here.
+    }
+
+    fn aborted(self, bytes_out: u64) {
+        let duration = self.started.elapsed().as_secs_f64();
+        let bytes_in = self.bytes_in.load(Ordering::Relaxed);
+        self.metrics
+            .record_http_error(duration, bytes_in, bytes_out);
+        // Dropping `checkin` closes the tunnel connection; an aborted body is
+        // never reused.
     }
 }
 
@@ -195,9 +233,14 @@ impl Drop for ProxyBody {
     fn drop(&mut self) {
         // Hyper can consider a content-length response finished without ever
         // polling the body to `None`. If every declared byte made it through,
-        // the tunnel connection is clean and can be reused.
-        if self.finish.is_some() && self.is_complete() {
-            self.finalize();
+        // the tunnel connection is clean and can be reused. Otherwise count
+        // the exchange as an error (status_class="error").
+        if let Some(finish) = self.finish.take() {
+            if self.is_complete() {
+                finish.complete(self.bytes_out);
+            } else {
+                finish.aborted(self.bytes_out);
+            }
         }
     }
 }
@@ -229,7 +272,10 @@ impl Body for ProxyBody {
                     return Poll::Ready(Some(Ok(frame)));
                 }
                 Poll::Ready(Some(Err(err))) => {
-                    this.finalize();
+                    let bytes_out = this.bytes_out;
+                    if let Some(finish) = this.finish.take() {
+                        finish.aborted(bytes_out);
+                    }
                     return Poll::Ready(Some(Err(Box::new(err) as BoxError)));
                 }
                 Poll::Ready(None) => {

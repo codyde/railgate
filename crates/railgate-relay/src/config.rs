@@ -11,8 +11,25 @@ pub struct RelayConfig {
     /// `PORT` (used by binaries that bind from config; `serve` takes a
     /// pre-bound listener).
     pub port: u16,
-    /// Shared auth token. `None` runs in open mode.
+    /// Shared auth token. `None` runs in open mode unless scoped tokens exist.
     pub token: Option<String>,
+    /// Optional JSON file of scoped tokens (`RAILGATE_TOKENS_FILE`).
+    pub tokens_file: Option<PathBuf>,
+    /// Static peer relay base URLs (`RAILGATE_PEERS`).
+    pub peers: Vec<String>,
+    /// Peer DNS name:port resolved every 10s (`RAILGATE_PEERS_DNS`).
+    pub peers_dns: Option<String>,
+    /// Shared secret for peer-to-peer calls (`RAILGATE_PEER_SECRET`).
+    pub peer_secret: Option<String>,
+    /// This replica's public base URL (`RAILGATE_SELF_ADDR`), used to exclude
+    /// self from a peer list.
+    pub self_addr: Option<String>,
+    /// Serve `/_railgate/metrics` without a bearer token
+    /// (`RAILGATE_METRICS_PUBLIC=1`).
+    pub metrics_public: bool,
+    /// Print one JSON access log line per completed HTTP exchange
+    /// (`RAILGATE_ACCESS_LOG=json`).
+    pub access_log_json: bool,
     /// Public host tunnels are served under, e.g. `tunnels.example.com` or
     /// `localhost:3000`.
     pub base_domain: String,
@@ -43,6 +60,13 @@ impl Default for RelayConfig {
         Self {
             port: 3000,
             token: None,
+            tokens_file: None,
+            peers: Vec::new(),
+            peers_dns: None,
+            peer_secret: None,
+            self_addr: None,
+            metrics_public: false,
+            access_log_json: false,
             base_domain: "localhost:3000".to_string(),
             protocol: "http".to_string(),
             max_body_bytes: 100 * 1024 * 1024,
@@ -117,6 +141,23 @@ impl RelayConfig {
         Self {
             port,
             token: env_string("RAILGATE_TOKEN").filter(|t| !t.is_empty()),
+            tokens_file: env_string("RAILGATE_TOKENS_FILE").map(PathBuf::from),
+            peers: env_string("RAILGATE_PEERS")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|peer| !peer.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            peers_dns: env_string("RAILGATE_PEERS_DNS"),
+            peer_secret: env_string("RAILGATE_PEER_SECRET"),
+            self_addr: env_string("RAILGATE_SELF_ADDR"),
+            metrics_public: env_bool("RAILGATE_METRICS_PUBLIC").unwrap_or(false),
+            access_log_json: env_string("RAILGATE_ACCESS_LOG")
+                .map(|value| value.eq_ignore_ascii_case("json"))
+                .unwrap_or(false),
             base_domain,
             protocol,
             max_body_bytes,

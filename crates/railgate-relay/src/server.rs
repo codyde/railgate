@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, REFERER, SEC_WEBSOCKET_ACCEPT,
+    CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, REFERER, SEC_WEBSOCKET_ACCEPT,
     SEC_WEBSOCKET_KEY, SERVER, UPGRADE,
 };
 use http::{HeaderMap, Request, Response, StatusCode, Uri};
@@ -19,8 +19,6 @@ use railgate_proto::{
     WsByteStream, DASHBOARD_SUBDOMAIN, TUNNELS_API_PATH, V2_CONNECT_PATH, V3_CONNECT_PATH,
     WHOAMI_PATH,
 };
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -28,6 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{Principal, TokenSet};
 use crate::body::{self, RespBody};
 use crate::config::RelayConfig;
 use crate::dashboard::{ActiveTunnelView, DashboardData, HistoricTunnelView, DASHBOARD_HTML};
@@ -52,13 +51,15 @@ pub async fn serve_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let tokens = TokenSet::load(&cfg)?;
+    let peers = crate::peers::PeerRegistry::from_config(&cfg).await?;
     let store = StoreHandle::open(cfg.db_path.as_deref());
-    let state = Arc::new(RelayState::new(cfg, store));
+    let state = Arc::new(RelayState::new(cfg, store, tokens, peers));
 
     tracing::info!(
         base_domain = %state.cfg.base_domain,
         protocol = %state.cfg.protocol,
-        open_mode = state.cfg.open_mode(),
+        open_mode = state.is_open(),
         "railgate relay listening"
     );
 
@@ -191,9 +192,30 @@ async fn route(
     };
     let (parts, body) = req.into_parts();
 
+    // Peer-to-peer endpoints authenticate with RAILGATE_PEER_SECRET. They are
+    // matched before tunnel routing so a peer URL that happens to look like a
+    // tunnel subdomain still reaches them.
+    if path.starts_with("/_railgate/internal/") {
+        return crate::peers::handle_internal(&state, &parts.method, &path, &parts.headers).await;
+    }
+
+    // Prometheus text exposition.
+    if path == crate::metrics::METRICS_PATH {
+        if !state.cfg.metrics_public && authenticate(&state, &parts.headers).is_none() {
+            return text_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
+        }
+        let body = crate::metrics::render(&state);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+            .header(SERVER, crate::SERVER_HEADER)
+            .body(body::full(Bytes::from(body)))
+            .expect("metrics response");
+    }
+
     // 1. Relay identity.
     if path == WHOAMI_PATH {
-        if !authorized(&state, &parts.headers) {
+        if authenticate(&state, &parts.headers).is_none() {
             return json_response(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({ "ok": false, "error": "Invalid token" }),
@@ -207,7 +229,7 @@ async fn route(
                 "protocol": state.cfg.protocol,
                 "protocolVersion": 2,
                 "protocolVersions": [2, 3],
-                "openMode": state.cfg.open_mode(),
+                "openMode": state.is_open(),
                 "version": env!("CARGO_PKG_VERSION"),
             }),
         );
@@ -215,22 +237,22 @@ async fn route(
 
     // 2. Tunnel control WebSocket.
     if path == V3_CONNECT_PATH {
-        if !authorized(&state, &parts.headers) {
+        let Some(principal) = authenticate(&state, &parts.headers) else {
             return json_response(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({ "ok": false, "error": "Invalid token" }),
             );
-        }
-        return accept_v3(state, parts.headers, on_upgrade, peer).await;
+        };
+        return accept_v3(state, principal, parts.headers, on_upgrade, peer).await;
     }
     if path == V2_CONNECT_PATH {
-        if !authorized(&state, &parts.headers) {
+        let Some(principal) = authenticate(&state, &parts.headers) else {
             return json_response(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({ "ok": false, "error": "Invalid token" }),
             );
-        }
-        return crate::v2::accept(state, parts.headers, on_upgrade, peer).await;
+        };
+        return crate::v2::accept(state, principal, parts.headers, on_upgrade, peer).await;
     }
 
     // 3. Subdomain, then path mode.
@@ -239,6 +261,20 @@ async fn route(
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
+    let wants_cluster = parts
+        .uri
+        .query()
+        .map(|query| {
+            query
+                .split('&')
+                .any(|part| part == "cluster=1" || part == "cluster=true" || part == "cluster")
+        })
+        .unwrap_or(false);
+    let original_uri = parts
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
 
     let mut target: Option<(String, String, Option<String>)> = None;
     if let Some(name) = extract_subdomain(&host, &state.cfg.base_domain) {
@@ -255,38 +291,62 @@ async fn route(
         // The reserved dashboard subdomain always serves the dashboard.
         if name == DASHBOARD_SUBDOMAIN {
             if path == TUNNELS_API_PATH {
-                return tunnels_api(&state).await;
+                return tunnels_api(&state, wants_cluster).await;
             }
             return dashboard_page();
         }
 
-        let Some(tunnel) = state.tunnel(&name) else {
+        let local = state.tunnel(&name).filter(|tunnel| tunnel.is_live());
+        if let Some(tunnel) = local {
+            if state.shutting_down.load(Ordering::SeqCst) {
+                return text_response(StatusCode::SERVICE_UNAVAILABLE, "Relay shutting down\n");
+            }
+            let forwarded = ForwardRequest {
+                method: parts.method,
+                path: forward_path,
+                headers: parts.headers,
+                body,
+                on_upgrade,
+                peer: Some(peer),
+                path_prefix,
+            };
+            if tunnel.v2.is_some() {
+                return crate::v2::forward(state, tunnel, forwarded).await;
+            }
+            return forward::forward(state, tunnel, forwarded).await;
+        }
+
+        // No local tunnel: consult peers, then proxy to the owner.
+        if let Some(stale) = state.tunnel(&name) {
+            state.retire_tunnel(&stale, "disconnected");
+        }
+        if state.shutting_down.load(Ordering::SeqCst) {
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "Relay shutting down\n");
+        }
+        if parts.headers.contains_key(crate::peers::HOP_HEADER) {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "Tunnel not found on this replica\n",
+            );
+        }
+        let owner = match &state.peers {
+            Some(peers) => peers.owner(&name, true).await,
+            None => None,
+        };
+        let Some(owner) = owner else {
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 &format!("No tunnel found for subdomain: {name}\n"),
             );
         };
-        if !tunnel.is_live() {
-            state.retire_tunnel(&tunnel, "disconnected");
-            return text_response(StatusCode::BAD_GATEWAY, "Tunnel client disconnected\n");
-        }
-        if state.shutting_down.load(Ordering::SeqCst) {
-            return text_response(StatusCode::SERVICE_UNAVAILABLE, "Relay shutting down\n");
-        }
-
-        let forwarded = ForwardRequest {
+        let forwarded = crate::peers::PeerForward {
             method: parts.method,
-            path: forward_path,
+            uri: original_uri,
             headers: parts.headers,
             body,
             on_upgrade,
-            peer: Some(peer),
-            path_prefix,
         };
-        if tunnel.v2.is_some() {
-            return crate::v2::forward(state, tunnel, forwarded).await;
-        }
-        return forward::forward(state, tunnel, forwarded).await;
+        return crate::peers::proxy(state, &owner, forwarded).await;
     }
 
     // 4. Base host.
@@ -294,7 +354,7 @@ async fn route(
         return dashboard_page();
     }
     if path == TUNNELS_API_PATH {
-        return tunnels_api(&state).await;
+        return tunnels_api(&state, wants_cluster).await;
     }
     notify_prefix_escape(&state, &parts.headers, &format!("{path}{query}"));
     text_response(StatusCode::OK, "railgate relay server\n")
@@ -302,6 +362,7 @@ async fn route(
 
 async fn accept_v3(
     state: SharedState,
+    principal: std::sync::Arc<Principal>,
     headers: HeaderMap,
     on_upgrade: Option<hyper::upgrade::OnUpgrade>,
     peer: SocketAddr,
@@ -331,7 +392,8 @@ async fn accept_v3(
                     Some(railgate_proto::tunnel_ws_config()),
                 )
                 .await;
-                session::run_session(state, WsByteStream::new(stream), Some(client_ip)).await;
+                session::run_session(state, principal, WsByteStream::new(stream), Some(client_ip))
+                    .await;
             }
             Err(err) => {
                 tracing::debug!(error = %err, "v3 websocket upgrade failed");
@@ -358,7 +420,16 @@ fn dashboard_page() -> Response<RespBody> {
         .expect("dashboard response")
 }
 
-async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
+async fn tunnels_api(state: &SharedState, cluster: bool) -> Response<RespBody> {
+    let data = if cluster {
+        crate::peers::cluster_data(state).await
+    } else {
+        dashboard_data(state, None).await
+    };
+    dashboard_json(data)
+}
+
+pub(crate) async fn dashboard_data(state: &SharedState, replica: Option<String>) -> DashboardData {
     let history = state.store.recent_closed(100).await;
 
     let mut active: Vec<ActiveTunnelView> = {
@@ -372,6 +443,8 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
                     state.cfg.protocol, tunnel.name, state.cfg.base_domain
                 ),
                 tcp_addr: tunnel.tcp_addr.clone(),
+                token: tunnel.token_name.clone(),
+                replica: replica.clone(),
                 client_ip: tunnel.client_ip.clone(),
                 opened_at: tunnel.created_at,
                 request_count: tunnel.request_count.load(Ordering::Relaxed),
@@ -382,10 +455,10 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
     };
     active.sort_by(|a, b| a.subdomain.cmp(&b.subdomain));
 
-    let data = DashboardData {
+    DashboardData {
         base_domain: state.cfg.base_domain.clone(),
         protocol: state.cfg.protocol.clone(),
-        open_mode: state.cfg.open_mode(),
+        open_mode: state.is_open(),
         durable_history: state.store.durable(),
         active,
         history: history
@@ -399,8 +472,10 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
                 close_reason: record.close_reason,
             })
             .collect(),
-    };
+    }
+}
 
+pub(crate) fn dashboard_json(data: DashboardData) -> Response<RespBody> {
     let bytes = serde_json::to_vec(&data).unwrap_or_default();
     Response::builder()
         .status(StatusCode::OK)
@@ -421,26 +496,14 @@ fn json_response(status: StatusCode, value: serde_json::Value) -> Response<RespB
         .expect("json response")
 }
 
-fn authorized(state: &RelayState, headers: &HeaderMap) -> bool {
-    let Some(expected) = &state.cfg.token else {
-        return true;
-    };
-    let Some(provided) = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    token_matches(provided, expected)
-}
-
-/// Constant-time token compare. Both sides are hashed first so the token
-/// length does not leak through timing.
-fn token_matches(provided: &str, expected: &str) -> bool {
-    let provided = Sha256::digest(provided.as_bytes());
-    let expected = Sha256::digest(expected.as_bytes());
-    provided.ct_eq(&expected).into()
+fn authenticate(state: &RelayState, headers: &HeaderMap) -> Option<std::sync::Arc<Principal>> {
+    let principal = state.tokens.authenticate(headers);
+    if principal.is_none() {
+        state
+            .metrics
+            .auth_failure(crate::metrics::AuthFailure::Token);
+    }
+    principal
 }
 
 /// Visitor address for logs/dashboard. Behind a trusted proxy (Railway), the

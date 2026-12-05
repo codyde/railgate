@@ -1548,9 +1548,18 @@ name = "railgate-client"
 version = "0.7.0-alpha.1"
 dependencies = [
  "anyhow",
+ "bytes",
  "futures",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
  "railgate-proto",
  "rand 0.9.5",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -1624,6 +1633,7 @@ name = "railgate-relay"
 version = "0.7.0-alpha.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "futures",
  "http",

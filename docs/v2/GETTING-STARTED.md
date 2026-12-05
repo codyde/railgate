@@ -132,6 +132,8 @@ railgate http 3000 -s my-app          # request a specific subdomain
 railgate http 3000 -s my-app --force  # take it from another live tunnel
 railgate http localhost:8080          # explicit local address
 railgate http 3000 --host-header localhost:3000
+railgate http 3000 --basic-auth user:pass
+railgate http 3000 --allow-ip 203.0.113.0/24 --allow-ip 10.0.0.0/8
 ```
 
 `--host-header` sets the `Host` header the relay sends to your local server;
@@ -139,12 +141,38 @@ the original visitor host remains available in `X-Forwarded-Host`. `--force`
 only affects a live conflicting tunnel; the displaced client receives a
 notice.
 
+`--basic-auth` requires visitors to supply HTTP basic credentials (401 with
+`WWW-Authenticate` otherwise). `--allow-ip` is repeatable and accepts IP
+addresses or CIDRs; disallowed visitors get 403. The relay decides the visitor
+IP using the same trusted-proxy rules as `X-Forwarded-For`; on a relay behind a
+proxy set `RAILGATE_TRUSTED_PROXY=true` (the default when `RAILWAY_*` is
+present).
+
+### Inspect and replay requests
+
+```sh
+railgate http 3000 --inspect                 # http://127.0.0.1:4040
+railgate http 3000 --inspect=0.0.0.0:4040    # share on your LAN (be careful)
+```
+
+The inspector is a local dashboard served by the client. It observes HTTP/1.1
+bytes without delaying or changing the tunnel, keeps the last 500
+request/response pairs with 64 KiB body previews, and supports replaying a
+captured request directly to your local server. The tunnel panel prints the
+inspector URL. In `railgate.yml`, set `inspect: true` on an HTTP tunnel; all
+inspected tunnels in one `up` share `http://127.0.0.1:4040`. The inspector has
+no authentication, so do not bind it to a public interface.
+
 ## Expose a TCP service
 
 ```sh
 railgate tcp 5432
 railgate tcp 5432 --remote-port 20001
+railgate tcp 5432 --allow-ip 203.0.113.0/24
 ```
+
+`--allow-ip` (repeatable) drops connections from IPs outside the listed
+CIDRs before they reach the tunnel.
 
 The relay must be configured with a public port range, for example
 `RAILGATE_TCP_PORTS=20000-20100`. Without it, the relay rejects the tunnel with
@@ -204,6 +232,8 @@ tunnels:
     expose: "http://localhost:3000"
     subdomain: app
     host_header: localhost:3000
+    basic_auth: user:pass
+    allow_ips: ["203.0.113.0/24"]
 
   api:
     expose: "https://localhost:8080"
@@ -212,6 +242,7 @@ tunnels:
   db:
     expose: "tcp://localhost:5432"
     remote_port: 20001
+    allow_ips: ["10.0.0.0/8"]
 
   private-api:
     connect: "railway://api:8080"
@@ -236,6 +267,8 @@ Entry fields:
 | `subdomain` | HTTP only | Requested public name. |
 | `host_header` | HTTP only | `Host` header sent to the local server. |
 | `remote_port` | TCP only | Preferred public port. |
+| `basic_auth` | HTTP only | Require `user:password` basic auth from visitors. |
+| `allow_ips` | HTTP/TCP | Visitor IP/CIDR allowlist. |
 
 Unknown fields are rejected, as is mixing fields that do not apply (for
 example `remote_port` on an HTTP tunnel, or `subdomain` on `connect`). Requested
@@ -259,6 +292,29 @@ tunnels, and exits non-zero if any checked relay is unreachable. Use
 instead of the configured ones; `-t <token>` overrides its token. `-t` without
 `-r` is ignored because `status` only reads tokens from the config for saved
 relays.
+
+## Use the relay as a forward proxy
+
+```sh
+railgate proxy                                # SOCKS5 on 127.0.0.1:1080
+railgate proxy --http 127.0.0.1:8080         # add HTTP proxy on :8080
+railgate proxy --socks5 127.0.0.1:1080 \
+  --http 127.0.0.1:8080 --proxy-auth user:pass
+```
+
+`railgate proxy` accepts SOCKS5 CONNECT (IPv4, IPv6 and domain names) and
+HTTP `CONNECT` / absolute-form `http://` requests. It opens
+`Connect` streams on one shared relay session, so the relay's
+`RAILGATE_CONNECT_ALLOW` and any scoped token's `connect_allow` decide what is
+reachable. Denied targets get SOCKS reply `0x02` (HTTP 403); unreachable
+targets get `0x04` (HTTP 502).
+
+Listeners bind loopback by default. A non-loopback address is refused unless
+you pass `--allow-lan`, which prints a warning. **This is an egress proxy into
+your relay's network**: anyone who can reach the listener can use that access.
+Keep it loopback-only and use a scoped relay token restricted to the targets
+you mean to expose. In `railgate.yml`, add a top-level `proxy:` block (same
+fields, `auth:` instead of `--proxy-auth`); `up` runs it alongside the tunnels.
 
 ## Bind a custom wildcard domain
 

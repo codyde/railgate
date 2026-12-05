@@ -115,11 +115,21 @@ pub enum TunnelKind {
         /// The original host is preserved in X-Forwarded-Host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_header: Option<String>,
+        /// `user:password` visitor protection. The relay stores only a hash.
+        /// Additive v3 field: older relays ignore it, older clients omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basic_auth: Option<String>,
+        /// Visitor IP allowlist (CIDRs). Empty means everyone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_ips: Vec<String>,
     },
     Tcp {
         /// Preferred public port on the relay. Any free port when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_port: Option<u16>,
+        /// Visitor IP allowlist (CIDRs). Empty means everyone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_ips: Vec<String>,
     },
 }
 
@@ -264,8 +274,68 @@ mod tests {
     #[test]
     fn tunnel_spec_defaults() {
         let t: TunnelSpec = serde_json::from_str(r#"{"id":"db","kind":{"type":"tcp"}}"#).unwrap();
-        assert_eq!(t.kind, TunnelKind::Tcp { remote_port: None });
+        assert_eq!(
+            t.kind,
+            TunnelKind::Tcp {
+                remote_port: None,
+                allow_ips: Vec::new()
+            }
+        );
         assert!(!t.force);
         assert!(t.name.is_none());
+    }
+
+    #[test]
+    fn old_http_specs_still_parse_and_new_fields_are_optional() {
+        // Exact shape emitted by clients before per-tunnel access existed.
+        let t: TunnelSpec =
+            serde_json::from_str(r#"{"id":"web","kind":{"type":"http"},"name":"app"}"#).unwrap();
+        assert_eq!(
+            t.kind,
+            TunnelKind::Http {
+                host_header: None,
+                basic_auth: None,
+                allow_ips: Vec::new()
+            }
+        );
+
+        let with_access: TunnelSpec = serde_json::from_str(
+            r#"{"id":"web","kind":{"type":"http","basic_auth":"u:p","allow_ips":["10.0.0.0/8"]}}"#,
+        )
+        .unwrap();
+        match with_access.kind {
+            TunnelKind::Http {
+                basic_auth,
+                allow_ips,
+                ..
+            } => {
+                assert_eq!(basic_auth.as_deref(), Some("u:p"));
+                assert_eq!(allow_ips, vec!["10.0.0.0/8".to_string()]);
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+
+        // Unknown fields from a newer peer are ignored (no deny_unknown_fields).
+        let newer: TunnelSpec = serde_json::from_str(
+            r#"{"id":"web","kind":{"type":"http","future_field":1},"future":true}"#,
+        )
+        .unwrap();
+        assert_eq!(newer.id, "web");
+
+        let encoded = serde_json::to_string(&TunnelSpec {
+            id: "web".into(),
+            kind: TunnelKind::Http {
+                host_header: None,
+                basic_auth: None,
+                allow_ips: Vec::new(),
+            },
+            name: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"id":"web","kind":{"type":"http"},"force":false}"#
+        );
     }
 }
