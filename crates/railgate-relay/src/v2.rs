@@ -53,6 +53,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{AccessPolicy, Principal, Scope};
 use crate::body::{self, BoxError, RespBody};
 use crate::forward::{self, ForwardRequest};
 use crate::path_mode;
@@ -331,6 +332,7 @@ impl V2Pending {
 
 pub(crate) async fn accept(
     state: SharedState,
+    principal: std::sync::Arc<Principal>,
     headers: HeaderMap,
     on_upgrade: Option<OnUpgrade>,
     peer: SocketAddr,
@@ -357,7 +359,7 @@ pub(crate) async fn accept(
                 let ws =
                     WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
                         .await;
-                run_session(state, ws, Some(client_ip)).await;
+                run_session(state, principal, ws, Some(client_ip)).await;
             }
             Err(err) => {
                 tracing::debug!(error = %err, "v2 websocket upgrade failed");
@@ -375,8 +377,12 @@ pub(crate) async fn accept(
         .expect("101 response")
 }
 
-async fn run_session<S>(state: SharedState, ws: WebSocketStream<S>, client_ip: Option<String>)
-where
+async fn run_session<S>(
+    state: SharedState,
+    principal: std::sync::Arc<Principal>,
+    ws: WebSocketStream<S>,
+    client_ip: Option<String>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (sink, mut stream) = ws.split();
@@ -448,6 +454,7 @@ where
                                 }
                                 match register(
                                     &state,
+                                    &principal,
                                     &conn,
                                     subdomain,
                                     protocol_version,
@@ -619,6 +626,7 @@ enum RegisterError {
 
 async fn register(
     state: &SharedState,
+    principal: &Principal,
     conn: &Arc<V2Conn>,
     subdomain: Option<String>,
     protocol_version: Option<u32>,
@@ -641,6 +649,20 @@ async fn register(
         return Err(RegisterError::Soft(format!(
             "Subdomain \"{DASHBOARD_SUBDOMAIN}\" is reserved for the relay dashboard"
         )));
+    }
+    if !principal.allows(Scope::Http) {
+        return Err(RegisterError::Soft(format!(
+            "token \"{}\" is not allowed to register an http tunnel",
+            principal.name
+        )));
+    }
+    if let Some(name) = &requested {
+        if !principal.allows_name(name) {
+            return Err(RegisterError::Soft(format!(
+                "token \"{}\" may not claim the name \"{name}\"",
+                principal.name
+            )));
+        }
     }
 
     // Serialize name allocation with v3 registrations.
@@ -675,12 +697,28 @@ async fn register(
 
     let name = match requested.take() {
         Some(name) => name,
-        None => loop {
-            let candidate = format!("{:08x}", rand::random::<u32>());
-            if state.tunnel(&candidate).is_none() {
-                break candidate;
+        None => {
+            let mut chosen = None;
+            for _ in 0..200 {
+                match principal.auto_name() {
+                    Some(candidate)
+                        if candidate != DASHBOARD_SUBDOMAIN
+                            && state.tunnel(&candidate).is_none() =>
+                    {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    Some(_) => continue,
+                    None => break,
+                }
             }
-        },
+            chosen.ok_or_else(|| {
+                RegisterError::Soft(format!(
+                    "token \"{}\" cannot be auto-assigned a name matching its patterns; request an explicit subdomain",
+                    principal.name
+                ))
+            })?
+        }
     };
 
     let created_at = now_ms();
@@ -729,6 +767,8 @@ async fn register(
         session: Weak::new(),
         client_ip,
         tcp_addr: None,
+        access: Arc::new(AccessPolicy::default()),
+        token_name: principal.name.clone(),
         pool: Arc::new(Pool::new()),
         record_id,
         created_at,

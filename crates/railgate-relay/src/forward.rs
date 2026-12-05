@@ -67,6 +67,15 @@ pub(crate) async fn forward(
     tunnel: Arc<Tunnel>,
     req: ForwardRequest,
 ) -> Response<RespBody> {
+    // Single visitor-protection gate for every HTTP/WebSocket request.
+    if let Some(response) =
+        tunnel
+            .access
+            .check_http(&req.headers, req.peer, state.cfg.trusted_proxy)
+    {
+        return response;
+    }
+
     let started = Instant::now();
     let method_str = req.method.to_string();
     let path_str = req.path.clone();

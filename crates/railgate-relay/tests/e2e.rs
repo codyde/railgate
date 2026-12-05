@@ -472,6 +472,7 @@ async fn real_client_tcp_tunnel_streams_fifty_mib() {
     let mut replacement = LocalTunnel::tcp("tcp2", echo_addr.to_string()).with_name("e2e-tcp2");
     replacement.spec.kind = railgate_proto::TunnelKind::Tcp {
         remote_port: Some(port),
+        allow_ips: Vec::new(),
     };
     let mut client = spawn_client(ClientConfig {
         relay_url: format!("http://127.0.0.1:{}", relay.port),

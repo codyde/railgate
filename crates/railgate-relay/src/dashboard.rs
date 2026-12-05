@@ -25,6 +25,8 @@ pub(crate) struct ActiveTunnelView {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tcp_addr: Option<String>,
+    /// Token name that registered the tunnel (never the token value).
+    pub token: String,
     pub client_ip: Option<String>,
     pub opened_at: i64,
     pub request_count: u64,

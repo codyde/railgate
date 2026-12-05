@@ -128,7 +128,11 @@ impl TestRelay {
 pub fn http_spec(id: &str, name: Option<&str>) -> TunnelSpec {
     TunnelSpec {
         id: id.to_string(),
-        kind: TunnelKind::Http { host_header: None },
+        kind: TunnelKind::Http {
+            host_header: None,
+            basic_auth: None,
+            allow_ips: Vec::new(),
+        },
         name: name.map(str::to_string),
         force: false,
     }
@@ -137,10 +141,42 @@ pub fn http_spec(id: &str, name: Option<&str>) -> TunnelSpec {
 pub fn tcp_spec(id: &str, name: Option<&str>, remote_port: Option<u16>) -> TunnelSpec {
     TunnelSpec {
         id: id.to_string(),
-        kind: TunnelKind::Tcp { remote_port },
+        kind: TunnelKind::Tcp {
+            remote_port,
+            allow_ips: Vec::new(),
+        },
         name: name.map(str::to_string),
         force: false,
     }
+}
+
+pub fn http_spec_access(
+    id: &str,
+    name: Option<&str>,
+    basic_auth: Option<&str>,
+    allow_ips: &[&str],
+) -> TunnelSpec {
+    let mut spec = http_spec(id, name);
+    spec.kind = TunnelKind::Http {
+        host_header: None,
+        basic_auth: basic_auth.map(str::to_string),
+        allow_ips: allow_ips.iter().map(|s| s.to_string()).collect(),
+    };
+    spec
+}
+
+pub fn tcp_spec_access(
+    id: &str,
+    name: Option<&str>,
+    remote_port: Option<u16>,
+    allow_ips: &[&str],
+) -> TunnelSpec {
+    let mut spec = tcp_spec(id, name, remote_port);
+    spec.kind = TunnelKind::Tcp {
+        remote_port,
+        allow_ips: allow_ips.iter().map(|s| s.to_string()).collect(),
+    };
+    spec
 }
 
 pub struct TestTunnel {
@@ -157,9 +193,18 @@ pub async fn try_connect(
     specs: Vec<TunnelSpec>,
     marker: &str,
 ) -> Result<TestTunnel, String> {
+    try_connect_with_token(relay, relay.token.as_deref(), specs, marker).await
+}
+
+pub async fn try_connect_with_token(
+    relay: &TestRelay,
+    token: Option<&str>,
+    specs: Vec<TunnelSpec>,
+    marker: &str,
+) -> Result<TestTunnel, String> {
     let url = format!("ws://127.0.0.1:{}{}", relay.port, V3_CONNECT_PATH);
     let mut request: Request<()> = url.as_str().into_client_request().unwrap();
-    if let Some(token) = &relay.token {
+    if let Some(token) = token {
         request
             .headers_mut()
             .insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
@@ -254,6 +299,17 @@ pub async fn try_connect(
 
 pub async fn connect_tunnel(relay: &TestRelay, specs: Vec<TunnelSpec>, marker: &str) -> TestTunnel {
     try_connect(relay, specs, marker)
+        .await
+        .unwrap_or_else(|err| panic!("tunnel registration failed: {err}"))
+}
+
+pub async fn connect_tunnel_with_token(
+    relay: &TestRelay,
+    token: Option<&str>,
+    specs: Vec<TunnelSpec>,
+    marker: &str,
+) -> TestTunnel {
+    try_connect_with_token(relay, token, specs, marker)
         .await
         .unwrap_or_else(|err| panic!("tunnel registration failed: {err}"))
 }

@@ -10,6 +10,7 @@ railgate-proto.workspace = true
 railgate-rewrite.workspace = true
 
 anyhow.workspace = true
+base64 = "0.22"
 bytes.workspace = true
 futures.workspace = true
 tokio.workspace = true

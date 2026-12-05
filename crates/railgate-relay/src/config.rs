@@ -11,8 +11,10 @@ pub struct RelayConfig {
     /// `PORT` (used by binaries that bind from config; `serve` takes a
     /// pre-bound listener).
     pub port: u16,
-    /// Shared auth token. `None` runs in open mode.
+    /// Shared auth token. `None` runs in open mode unless scoped tokens exist.
     pub token: Option<String>,
+    /// Optional JSON file of scoped tokens (`RAILGATE_TOKENS_FILE`).
+    pub tokens_file: Option<PathBuf>,
     /// Public host tunnels are served under, e.g. `tunnels.example.com` or
     /// `localhost:3000`.
     pub base_domain: String,
@@ -43,6 +45,7 @@ impl Default for RelayConfig {
         Self {
             port: 3000,
             token: None,
+            tokens_file: None,
             base_domain: "localhost:3000".to_string(),
             protocol: "http".to_string(),
             max_body_bytes: 100 * 1024 * 1024,
@@ -117,6 +120,7 @@ impl RelayConfig {
         Self {
             port,
             token: env_string("RAILGATE_TOKEN").filter(|t| !t.is_empty()),
+            tokens_file: env_string("RAILGATE_TOKENS_FILE").map(PathBuf::from),
             base_domain,
             protocol,
             max_body_bytes,

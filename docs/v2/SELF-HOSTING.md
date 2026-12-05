@@ -24,6 +24,35 @@ SIGTERM and drains in-flight requests for up to five seconds.
 If `RAILGATE_TOKEN` is unset or empty, the relay runs in **open mode**: anyone
 who can reach it can register tunnels. Only do that on a trusted local network.
 
+### Scoped tokens
+
+For teams, set `RAILGATE_TOKENS_FILE` to a JSON file of scoped tokens instead
+of (or alongside) one all-powerful `RAILGATE_TOKEN`:
+
+```json
+[
+  {"name": "ci", "token": "ci-secret",
+   "scopes": ["http"], "names": ["ci-*"]},
+  {"name": "ops", "token_sha256": "<64 hex chars>",
+   "scopes": ["http", "tcp", "connect"],
+   "names": ["ops-*"], "connect_allow": ["*.railway.internal:5432"]}
+]
+```
+
+- `scopes` is any of `http`, `tcp`, `connect`.
+- `names` are globs for the public name. If omitted, any name is allowed. If a
+  client requests no name, the relay generates one matching the globs, or
+  rejects the registration when that is impossible.
+- `connect_allow` narrows the relay's `RAILGATE_CONNECT_ALLOW`; a target must
+  match both. Omit it to inherit the relay list.
+- Use `token_sha256` (hex SHA-256 of the token) for production. `token` plain
+  text is accepted for convenience.
+- `RAILGATE_TOKEN` remains an all-scopes token named `default`. The tunnel API
+  reports each tunnel's token `name`, never the token.
+
+The file is read at startup; restart the relay to change it. An unreadable or
+invalid file aborts startup.
+
 ## Run it in Docker
 
 The repository's `Dockerfile.relay` builds a static musl binary into
@@ -147,7 +176,8 @@ These are read by `RelayConfig::from_env()` at startup. Boolean values accept
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `3000` | HTTP listen port. `serve` always binds `0.0.0.0`. Invalid values abort startup. |
-| `RAILGATE_TOKEN` | unset (open mode) | Shared bearer token for tunnel registration, `whoami`, the tunnels API and `connect`. Empty means open mode. |
+| `RAILGATE_TOKEN` | unset (open mode) | Shared all-scopes bearer token for tunnel registration, `whoami`, the tunnels API and `connect`. Empty means open mode unless scoped tokens are configured. |
+| `RAILGATE_TOKENS_FILE` | unset | JSON file of scoped tokens (see “Scoped tokens”). Read at startup. |
 | `BASE_DOMAIN` | `RAILWAY_PUBLIC_DOMAIN`, else `localhost:<PORT>` | Public host suffix for tunnel URLs, e.g. `tunnels.example.com`. A port is allowed for local use. |
 | `RAILWAY_PUBLIC_DOMAIN` | unset | Fallback for `BASE_DOMAIN`. Railway sets this automatically. |
 | `PROTOCOL` | `http`; `https` when `BASE_DOMAIN` or `RAILWAY_PUBLIC_DOMAIN` is set | Scheme used in advertised tunnel URLs. Only `http` and `https` are recognized; this does not enable TLS. |
@@ -202,11 +232,12 @@ Glob rules:
   `x.railway.internal.evil.com:1`.
 - IPv6 targets use `[addr]:port`.
 
-The allow-list is the security boundary — treat it as such. `connect` is
-available to anyone holding the relay token, and its traffic bypasses the HTTP
-request path (no body limits, no HTTP request timeout; the relay still applies
-a 10-second dial timeout). Keep the patterns narrow, do not enable it on a
-relay in open mode, and rotate the token if it leaks.
+The allow-list is the security boundary — treat it as such. A caller must hold
+a token with the `connect` scope, and a scoped token's `connect_allow` further
+narrows this list. `connect` traffic bypasses the HTTP request path (no body
+limits, no HTTP request timeout; the relay still applies a 10-second dial
+timeout). Keep the patterns narrow, do not enable it on a relay in open mode,
+and rotate tokens if they leak.
 
 ## Wildcard TLS and path mode
 

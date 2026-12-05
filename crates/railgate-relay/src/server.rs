@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, REFERER, SEC_WEBSOCKET_ACCEPT,
+    CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, REFERER, SEC_WEBSOCKET_ACCEPT,
     SEC_WEBSOCKET_KEY, SERVER, UPGRADE,
 };
 use http::{HeaderMap, Request, Response, StatusCode, Uri};
@@ -19,8 +19,6 @@ use railgate_proto::{
     WsByteStream, DASHBOARD_SUBDOMAIN, TUNNELS_API_PATH, V2_CONNECT_PATH, V3_CONNECT_PATH,
     WHOAMI_PATH,
 };
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -28,6 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{Principal, TokenSet};
 use crate::body::{self, RespBody};
 use crate::config::RelayConfig;
 use crate::dashboard::{ActiveTunnelView, DashboardData, HistoricTunnelView, DASHBOARD_HTML};
@@ -52,13 +51,14 @@ pub async fn serve_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let tokens = TokenSet::load(&cfg)?;
     let store = StoreHandle::open(cfg.db_path.as_deref());
-    let state = Arc::new(RelayState::new(cfg, store));
+    let state = Arc::new(RelayState::new(cfg, store, tokens));
 
     tracing::info!(
         base_domain = %state.cfg.base_domain,
         protocol = %state.cfg.protocol,
-        open_mode = state.cfg.open_mode(),
+        open_mode = state.is_open(),
         "railgate relay listening"
     );
 
@@ -193,7 +193,7 @@ async fn route(
 
     // 1. Relay identity.
     if path == WHOAMI_PATH {
-        if !authorized(&state, &parts.headers) {
+        if authenticate(&state, &parts.headers).is_none() {
             return json_response(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({ "ok": false, "error": "Invalid token" }),
@@ -207,7 +207,7 @@ async fn route(
                 "protocol": state.cfg.protocol,
                 "protocolVersion": 2,
                 "protocolVersions": [2, 3],
-                "openMode": state.cfg.open_mode(),
+                "openMode": state.is_open(),
                 "version": env!("CARGO_PKG_VERSION"),
             }),
         );
@@ -215,22 +215,22 @@ async fn route(
 
     // 2. Tunnel control WebSocket.
     if path == V3_CONNECT_PATH {
-        if !authorized(&state, &parts.headers) {
+        let Some(principal) = authenticate(&state, &parts.headers) else {
             return json_response(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({ "ok": false, "error": "Invalid token" }),
             );
-        }
-        return accept_v3(state, parts.headers, on_upgrade, peer).await;
+        };
+        return accept_v3(state, principal, parts.headers, on_upgrade, peer).await;
     }
     if path == V2_CONNECT_PATH {
-        if !authorized(&state, &parts.headers) {
+        let Some(principal) = authenticate(&state, &parts.headers) else {
             return json_response(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({ "ok": false, "error": "Invalid token" }),
             );
-        }
-        return crate::v2::accept(state, parts.headers, on_upgrade, peer).await;
+        };
+        return crate::v2::accept(state, principal, parts.headers, on_upgrade, peer).await;
     }
 
     // 3. Subdomain, then path mode.
@@ -302,6 +302,7 @@ async fn route(
 
 async fn accept_v3(
     state: SharedState,
+    principal: std::sync::Arc<Principal>,
     headers: HeaderMap,
     on_upgrade: Option<hyper::upgrade::OnUpgrade>,
     peer: SocketAddr,
@@ -328,7 +329,8 @@ async fn accept_v3(
                 let stream =
                     WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
                         .await;
-                session::run_session(state, WsByteStream::new(stream), Some(client_ip)).await;
+                session::run_session(state, principal, WsByteStream::new(stream), Some(client_ip))
+                    .await;
             }
             Err(err) => {
                 tracing::debug!(error = %err, "v3 websocket upgrade failed");
@@ -369,6 +371,7 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
                     state.cfg.protocol, tunnel.name, state.cfg.base_domain
                 ),
                 tcp_addr: tunnel.tcp_addr.clone(),
+                token: tunnel.token_name.clone(),
                 client_ip: tunnel.client_ip.clone(),
                 opened_at: tunnel.created_at,
                 request_count: tunnel.request_count.load(Ordering::Relaxed),
@@ -382,7 +385,7 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
     let data = DashboardData {
         base_domain: state.cfg.base_domain.clone(),
         protocol: state.cfg.protocol.clone(),
-        open_mode: state.cfg.open_mode(),
+        open_mode: state.is_open(),
         durable_history: state.store.durable(),
         active,
         history: history
@@ -418,26 +421,8 @@ fn json_response(status: StatusCode, value: serde_json::Value) -> Response<RespB
         .expect("json response")
 }
 
-fn authorized(state: &RelayState, headers: &HeaderMap) -> bool {
-    let Some(expected) = &state.cfg.token else {
-        return true;
-    };
-    let Some(provided) = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    token_matches(provided, expected)
-}
-
-/// Constant-time token compare. Both sides are hashed first so the token
-/// length does not leak through timing.
-fn token_matches(provided: &str, expected: &str) -> bool {
-    let provided = Sha256::digest(provided.as_bytes());
-    let expected = Sha256::digest(expected.as_bytes());
-    provided.ct_eq(&expected).into()
+fn authenticate(state: &RelayState, headers: &HeaderMap) -> Option<std::sync::Arc<Principal>> {
+    state.tokens.authenticate(headers)
 }
 
 /// Visitor address for logs/dashboard. Behind a trusted proxy (Railway), the
