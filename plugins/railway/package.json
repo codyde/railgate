@@ -1,0 +1,25 @@
+{
+  "name": "@railgate/railway",
+  "version": "0.1.0",
+  "description": "Railway hosting provider plugin for railgate v2.",
+  "type": "commonjs",
+  "bin": {
+    "railgate-railway": "dist/railgate-railway"
+  },
+  "files": [
+    "dist/railgate-railway",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.27.4",
+    "typescript": "^5.6.0"
+  }
+}

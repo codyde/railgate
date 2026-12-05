@@ -10,7 +10,10 @@ export default defineConfig({
     },
   },
   test: {
-    include: ["{shared,relay,cli}/src/**/*.test.ts"],
+    include: [
+      "{shared,relay,cli}/src/**/*.test.ts",
+      "plugins/*/src/**/*.test.ts",
+    ],
     environment: "node",
   },
 });

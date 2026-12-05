@@ -5,11 +5,12 @@
   "workspaces": [
     "shared",
     "relay",
-    "cli"
+    "cli",
+    "plugins/railway"
   ],
   "scripts": {
-    "build": "tsc -b",
-    "typecheck": "tsc -b",
+    "build": "tsc -b && npm run build --workspace @railgate/railway",
+    "typecheck": "tsc -b && npm run typecheck --workspace @railgate/railway",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint .",
