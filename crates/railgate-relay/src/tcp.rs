@@ -118,6 +118,7 @@ pub(crate) fn spawn(tunnel: Arc<Tunnel>, listener: TcpListener) {
                 _ = tunnel.cancel.cancelled() => break,
                 accepted = listener.accept() => match accepted {
                     Ok((mut socket, peer)) => {
+                        let _ = socket.set_nodelay(true);
                         tunnel.request_count.fetch_add(1, Ordering::Relaxed);
                         let tunnel = tunnel.clone();
                         tokio::spawn(async move {

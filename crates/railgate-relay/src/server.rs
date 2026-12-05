@@ -72,6 +72,9 @@ where
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
+                        // Tunnel sessions carry many small yamux frames; Nagle
+                        // plus the peer's delayed ACK adds ~40 ms per exchange.
+                        let _ = stream.set_nodelay(true);
                         let state = state.clone();
                         connections.spawn(async move {
                             serve_connection(state, stream, peer).await;
