@@ -21,7 +21,7 @@ pub mod ws;
 
 use serde::{Deserialize, Serialize};
 
-pub use frame::{read_frame, write_frame, FrameError, MAX_FRAME_LEN};
+pub use frame::{read_frame, read_frame_bytes, write_frame, FrameError, MAX_FRAME_LEN};
 pub use mux::{Mux, MuxConfig, MuxIncoming, MuxStream, Side};
 pub use ws::WsByteStream;
 

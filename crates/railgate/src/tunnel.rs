@@ -17,8 +17,8 @@ use railgate_proto::{RegisteredTunnel, RelayInfo};
 use tokio::sync::{mpsc, watch};
 
 use crate::ui::{
-    format_elapsed, print_fatal, print_info, print_notice, print_panel, print_request_log,
-    print_success, print_warning, timestamp, tunnel_urls, Spinner, Style,
+    format_elapsed, print_fatal, print_info, print_notice, print_panel, print_success,
+    print_warning, timestamp, tunnel_urls, write_request_log, Spinner, Style,
 };
 
 /// What the Ctrl+C summary counts for this session.
@@ -235,6 +235,9 @@ struct Renderer {
     fatal: bool,
     connected_once: bool,
     registered_once: bool,
+    /// Buffered stdout for request log lines (one syscall per batch, not per
+    /// request). Flushed before any other output to preserve ordering.
+    log_out: std::io::BufWriter<std::io::Stdout>,
 }
 
 impl Renderer {
@@ -266,6 +269,7 @@ impl Renderer {
             fatal: false,
             connected_once: false,
             registered_once: false,
+            log_out: std::io::BufWriter::new(std::io::stdout()),
         }
     }
 
@@ -274,6 +278,10 @@ impl Renderer {
     }
 
     fn handle(&mut self, tag: Option<String>, event: ClientEvent) {
+        if !matches!(event, ClientEvent::Request(_)) {
+            // Keep request-log lines (buffered) in order with other output.
+            let _ = std::io::Write::flush(&mut self.log_out);
+        }
         match event {
             ClientEvent::Connecting { attempt } => self.on_connecting(attempt),
             ClientEvent::Registered { relay, tunnels } => self.on_registered(relay, tunnels),
@@ -286,7 +294,7 @@ impl Renderer {
                     .prefix_logs
                     .then_some(log.tunnel.as_str())
                     .filter(|name| !name.is_empty());
-                print_request_log(self.style, &log, prefix);
+                let _ = write_request_log(&mut self.log_out, self.style, &log, prefix);
             }
             ClientEvent::TcpConnection { tunnel, peer } => {
                 self.stats.connections += 1;
@@ -535,7 +543,8 @@ impl Renderer {
         println!("  {}{}", prefix, self.style.dim(&line));
     }
 
-    fn print_summary(&self) {
+    fn print_summary(&mut self) {
+        let _ = std::io::Write::flush(&mut self.log_out);
         let (count, noun) = match self.summary {
             SummaryMode::Requests => (self.stats.requests, "request"),
             SummaryMode::Connections => (self.stats.connections, "connection"),

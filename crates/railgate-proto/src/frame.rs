@@ -33,11 +33,11 @@ where
     Ok(())
 }
 
-/// Read one frame. Returns `Ok(None)` on clean EOF before a frame starts.
-pub async fn read_frame<R, T>(r: &mut R) -> Result<Option<T>, FrameError>
+/// Read one frame's JSON body. Returns `Ok(None)` on clean EOF before a frame
+/// starts. Lets callers inspect the tag or pick a faster decoder.
+pub async fn read_frame_bytes<R>(r: &mut R) -> Result<Option<Vec<u8>>, FrameError>
 where
     R: AsyncRead + Unpin,
-    T: DeserializeOwned,
 {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
@@ -51,7 +51,19 @@ where
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    Ok(Some(body))
+}
+
+/// Read one frame. Returns `Ok(None)` on clean EOF before a frame starts.
+pub async fn read_frame<R, T>(r: &mut R) -> Result<Option<T>, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    match read_frame_bytes(r).await? {
+        None => Ok(None),
+        Some(body) => Ok(Some(serde_json::from_slice(&body)?)),
+    }
 }
 
 #[cfg(test)]
