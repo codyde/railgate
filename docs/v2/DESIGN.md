@@ -41,6 +41,14 @@ services (e.g. a Railway private network) from your laptop. Hosting providers
   bytes verbatim to its local target (`copy_bidirectional`). Upgrades (WebSocket)
   are hyper upgrades on both relay sides → raw copy. The relay emits `RequestLog`
   on the control stream after each response finishes.
+- **Fast path (experimental)**: `RAILGATE_FASTPATH=1` replaces the hyper client
+  over the tunnel stream with a minimal HTTP/1.1 writer/reader for bodyless
+  HTTP/1.1 requests. The visitor side stays hyper, so upgrades, access
+  control, metrics and path mode are unchanged. Request bodies, `Expect`,
+  trailers, `Connection`/`Upgrade`, HTTP/1.0, `CONNECT` and path mode fall
+  back to hyper. It is off by default: measurements on the v2 perf box showed
+  no per-request instruction or syscall win (the visitor-side hyper server
+  dominates), so it exists only for further experiments.
 - **TCP tunnel**: relay binds a public port (from `RAILGATE_TCP_PORTS`, e.g.
   `20000-20100`); each accepted connection → `StreamOpen::Tcp` stream → client
   pipes to local target.
@@ -65,7 +73,7 @@ stripped. Path mode rewrites `Location`, `Set-Cookie` Path, and (streaming, via
 Env: `PORT`, `RAILGATE_TOKEN` (absent = open mode), `BASE_DOMAIN`,
 `RAILWAY_PUBLIC_DOMAIN`, `PROTOCOL`, `RAILGATE_DATA_DIR`/`RAILGATE_DB_PATH`
 (SQLite history, same schema as v0.6), `RAILGATE_MAX_BODY_BYTES`,
-`RAILGATE_REQUEST_TIMEOUT_MS`, `RAILGATE_TCP_PORTS`, `RAILGATE_TCP_HOST`
+`RAILGATE_REQUEST_TIMEOUT_MS`, `RAILGATE_FASTPATH` (experimental: bodyless HTTP/1.1 requests bypass the hyper tunnel-side client; default off), `RAILGATE_TCP_PORTS`, `RAILGATE_TCP_HOST`
 (public host for tcp addrs), `RAILGATE_CONNECT_ALLOW`, `RAILGATE_TRUSTED_PROXY`
 (trust X-Forwarded-For for client IP; default true when `RAILWAY_*` env present),
 `RAILGATE_WILDCARD_TLS` (default: false if base domain ends in `.up.railway.app`, else true).
