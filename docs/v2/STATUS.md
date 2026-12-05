@@ -10,8 +10,7 @@ Namecheap calls. Build log with screenshots: https://railgate-v2.hatchway.run/
 |---|---|---|
 | `railgate-proto` — yamux over WebSocket, framed control protocol v3 | done | unit tests (5 MiB, 200 concurrent streams) |
 | `railgate` single binary: `serve`, `http`, `tcp`, `connect`, `proxy`, `up`, `setup`, `status`, `auth`, `domain`, `plugin`, `reset` | done | 68 CLI tests + manual runs (screenshots on the feed) |
-| Relay: routing/dashboard/history parity with 0.6, pooling, streaming bodies, WebSocket upgrades | done | 76 relay tests |
-| Old Node CLI (protocol v2) against the Rust relay | done | tests spawn the real 0.6 CLI |
+| Relay: routing/dashboard/history, pooling, streaming bodies, WebSocket upgrades | done | 59 relay tests |
 | TCP tunnels, `connect`, SOCKS5/HTTP proxy egress | done | e2e with real client (50 MiB SHA-256) |
 | Streaming path-mode HTML rewriter | done | byte-equality vs lol_html, 52 MB stream |
 | Scoped tokens, per-tunnel basic auth + IP allowlists | done | access tests + manual demo |
@@ -22,10 +21,9 @@ Namecheap calls. Build log with screenshots: https://railgate-v2.hatchway.run/
 | Plugin host + Rust SDK | done | 15 tests |
 | `railgate-railway` (TypeScript) | done | mocked fetch; **no live Railway calls** — `tcpProxyCreate`, redeploy semantics unverified (see plugins/railway/README.md) |
 | `railgate-cloudflare`, `railgate-namecheap` | done | mock API servers; **no live API calls** |
-| Node 0.6 backpressure fix (Phase 0) | done | branch `phase0-backpressure` (from `main`), 67 tests |
 | Dockerfile.relay (15.4 MB), Rust CI, release workflow, npm packaging | done | image built + smoke-tested locally; npm tarballs installed + `npx railgate` tunnel; **workflows never ran on GitHub** |
 
-Workspace: 266 Rust tests green; `cargo fmt --check` and `clippy -D warnings` clean.
+Workspace: Rust tests green; `cargo fmt --check` and `clippy -D warnings` clean.
 
 ## Performance (interleaved runs vs Node 0.6, see dashboard for the table)
 

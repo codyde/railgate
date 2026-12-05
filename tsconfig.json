@@ -1,8 +1,4 @@
 {
   "files": [],
-  "references": [
-    { "path": "shared" },
-    { "path": "relay" },
-    { "path": "cli" }
-  ]
+  "references": [{ "path": "plugins/railway" }]
 }

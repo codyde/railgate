@@ -1,5 +1,5 @@
-//! Relay configuration, resolved from the environment exactly like the Node
-//! relay (`relay/src/index.ts`) plus the v2 additions from `docs/v2/DESIGN.md`.
+//! Relay configuration, resolved from the environment described in
+//! `docs/v2/DESIGN.md`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -113,8 +113,7 @@ impl Default for RelayConfig {
 }
 
 impl RelayConfig {
-    /// Resolve configuration from the process environment. Mirrors
-    /// `relay/src/index.ts` for the v0.6 variables and adds the v2 ones.
+    /// Resolve configuration from the process environment.
     pub fn from_env() -> Self {
         let port = env_string("PORT")
             .and_then(|v| v.parse().ok())

@@ -20,7 +20,6 @@ const STATUS_CLASSES: [&str; 5] = ["2xx", "3xx", "4xx", "5xx", "error"];
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Protocol {
-    V2,
     V3,
 }
 
@@ -32,7 +31,6 @@ pub(crate) struct SessionGuard {
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         let counter = match self.protocol {
-            Protocol::V2 => &self.metrics.sessions_v2,
             Protocol::V3 => &self.metrics.sessions_v3,
         };
         counter.fetch_sub(1, Ordering::Relaxed);
@@ -40,7 +38,6 @@ impl Drop for SessionGuard {
 }
 
 pub(crate) struct Metrics {
-    sessions_v2: AtomicU64,
     sessions_v3: AtomicU64,
     requests: [AtomicU64; 5],
     buckets: [AtomicU64; BUCKETS.len()],
@@ -62,7 +59,6 @@ pub(crate) struct Metrics {
 impl Metrics {
     pub(crate) fn new() -> Self {
         Self {
-            sessions_v2: AtomicU64::new(0),
             sessions_v3: AtomicU64::new(0),
             requests: std::array::from_fn(|_| AtomicU64::new(0)),
             buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -84,7 +80,6 @@ impl Metrics {
 
     pub(crate) fn session(self: &Arc<Self>, protocol: Protocol) -> SessionGuard {
         let counter = match protocol {
-            Protocol::V2 => &self.sessions_v2,
             Protocol::V3 => &self.sessions_v3,
         };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -251,11 +246,6 @@ pub(crate) fn render(state: &crate::state::RelayState) -> String {
 
     out.push_str("# HELP railgate_sessions_active Live tunnel sessions.\n");
     out.push_str("# TYPE railgate_sessions_active gauge\n");
-    let _ = writeln!(
-        out,
-        "railgate_sessions_active{{protocol=\"v2\"}} {}",
-        metrics.sessions_v2.load(Ordering::Relaxed)
-    );
     let _ = writeln!(
         out,
         "railgate_sessions_active{{protocol=\"v3\"}} {}",

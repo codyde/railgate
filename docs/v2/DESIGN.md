@@ -11,7 +11,7 @@ services (e.g. a Railway private network) from your laptop. Hosting providers
 2. Bounded memory under slow consumers (per-stream flow control end to end).
 3. HTTP, WebSocket, TCP tunnels and reverse `connect` on one data plane.
 4. Providers as out-of-process plugins; Railway is `railgate-railway`.
-5. Existing `npx railgate` (protocol v2) clients keep working against the new relay.
+5. Existing config files migrate on read; old relays and CLIs are not supported.
 
 ## Crates
 
@@ -23,7 +23,7 @@ services (e.g. a Railway private network) from your laptop. Hosting providers
 | `railgate-client` | Library: tunnel client (`railgate http/tcp/connect`). |
 | `railgate-plugin` | Plugin protocol types + host (spawns `railgate-<name>`, JSON-RPC over stdio). |
 | `railgate` | The single binary (clap CLI) wiring everything together. |
-| `plugins/railway` | `railgate-railway` provider plugin (TypeScript, ported from `cli/src/railway`). |
+| `plugins/railway` | `railgate-railway` provider plugin (TypeScript). |
 | `crates/railgate-cloudflare`, `crates/railgate-namecheap` | DNS provider plugins (`dns` capability). |
 
 ## Protocol v3 (see `crates/railgate-proto/src/lib.rs` for the types)
@@ -51,20 +51,21 @@ services (e.g. a Railway private network) from your laptop. Hosting providers
 Flow control: yamux per-stream windows + hyper/tokio backpressure. No component
 buffers an unbounded amount: a slow visitor stalls only its own stream.
 
-## Relay HTTP routing (behavior parity with the Node relay)
+## Relay HTTP routing
 
-Order: `WHOAMI_PATH` → v3/v2 WebSocket upgrade on connect paths → subdomain from
+Order: `WHOAMI_PATH` → v3 WebSocket upgrade → subdomain from
 `Host` (`<name>.<base_domain>`) → path mode `/_t/<name>/...` → base host: `/` serves
 dashboard HTML, `TUNNELS_API_PATH` serves JSON, else `railgate relay server\n` (200).
 `dashboard.<base>` always serves the dashboard. Unknown tunnel → 502
-`No tunnel found for subdomain: <name>`. Forwarded headers: X-Forwarded-For
+`No tunnel found for subdomain: <name>`. `/_tunnel/connect` returns 426 with an
+upgrade hint. Forwarded headers: X-Forwarded-For
 (append), X-Forwarded-Proto, X-Forwarded-Host, Forwarded. Hop-by-hop headers
 stripped. Path mode rewrites `Location`, `Set-Cookie` Path, and (streaming, via
 `lol_html`) root-absolute URLs in uncompressed HTML.
 
 Env: `PORT`, `RAILGATE_TOKEN` (absent = open mode), `BASE_DOMAIN`,
 `RAILWAY_PUBLIC_DOMAIN`, `PROTOCOL`, `RAILGATE_DATA_DIR`/`RAILGATE_DB_PATH`
-(SQLite history, same schema as v0.6), `RAILGATE_MAX_BODY_BYTES`,
+(SQLite history), `RAILGATE_MAX_BODY_BYTES`,
 `RAILGATE_REQUEST_TIMEOUT_MS`, `RAILGATE_TCP_PORTS`, `RAILGATE_TCP_HOST`
 (public host for tcp addrs), `RAILGATE_CONNECT_ALLOW`, `RAILGATE_TRUSTED_PROXY`
 (trust X-Forwarded-For for client IP; default true when `RAILWAY_*` env present),
@@ -155,7 +156,7 @@ Global: `~/.config/railgate/config.json` (or `$XDG_CONFIG_HOME/railgate/`), v2 s
                            "provider": "railway", "provider_ref": { … } } } }
 ```
 
-The v0.6 shape (`relayUrl`, `token`, `railway: {…}`) is migrated on read.
+The legacy flat shape (`relayUrl`, `token`, `railway: {…}`) is migrated on read.
 Project file `railgate.yml` declares tunnels (`expose`/`connect`) for `railgate up`.
 
 ## CLI surface

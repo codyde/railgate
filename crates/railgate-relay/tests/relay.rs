@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, LOCATION, SET_COOKIE};
 use http::Method;
-use railgate_proto::{RelayControl, WHOAMI_PATH};
+use railgate_proto::{RelayControl, V2_CONNECT_PATH, WHOAMI_PATH};
 use support::*;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -207,8 +207,8 @@ async fn rejects_bad_tokens_on_connect_and_whoami() {
     assert_eq!(status, 200);
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["ok"], true);
-    assert_eq!(value["protocolVersion"], 2);
-    assert_eq!(value["protocolVersions"], serde_json::json!([2, 3]));
+    assert_eq!(value["protocolVersion"], 3);
+    assert_eq!(value["protocolVersions"], serde_json::json!([3]));
     assert_eq!(value["baseDomain"], relay.base_domain);
     assert_eq!(value["protocol"], "http");
     assert_eq!(value["openMode"], false);
@@ -220,6 +220,24 @@ async fn rejects_bad_tokens_on_connect_and_whoami() {
         .unwrap()
         .starts_with("railgate/"));
 
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_connect_path_returns_426_with_upgrade_hint() {
+    let relay = TestRelay::start(None).await;
+    let (status, _, body) = http_request(
+        relay.port,
+        &relay.base_domain,
+        Method::GET,
+        V2_CONNECT_PATH,
+        None,
+    )
+    .await;
+    assert_eq!(status, 426);
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("protocol v3"), "body: {text}");
+    assert!(text.contains("/_railgate/v3/connect"), "body: {text}");
     relay.stop().await;
 }
 

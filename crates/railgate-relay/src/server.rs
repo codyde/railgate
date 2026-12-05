@@ -306,8 +306,8 @@ async fn route(
                 "ok": true,
                 "baseDomain": state.cfg.base_domain,
                 "protocol": state.cfg.protocol,
-                "protocolVersion": 2,
-                "protocolVersions": [2, 3],
+                "protocolVersion": 3,
+                "protocolVersions": [3],
                 "openMode": state.is_open(),
                 "version": env!("CARGO_PKG_VERSION"),
             }),
@@ -325,13 +325,11 @@ async fn route(
         return accept_v3(state, principal, parts.headers, on_upgrade, peer).await;
     }
     if path == V2_CONNECT_PATH {
-        let Some(principal) = authenticate(&state, &parts.headers) else {
-            return json_response(
-                StatusCode::UNAUTHORIZED,
-                serde_json::json!({ "ok": false, "error": "Invalid token" }),
-            );
-        };
-        return crate::v2::accept(state, principal, parts.headers, on_upgrade, peer).await;
+        return text_response(
+            StatusCode::UPGRADE_REQUIRED,
+            "This relay speaks railgate protocol v3 only. Upgrade to railgate >= 0.7 \
+             and connect to /_railgate/v3/connect (install the new CLI).\n",
+        );
     }
 
     // 3. Subdomain, then path mode.
@@ -389,9 +387,6 @@ async fn route(
                 peer: Some(peer),
                 path_prefix,
             };
-            if tunnel.v2.is_some() {
-                return crate::v2::forward(state, tunnel, forwarded).await;
-            }
             return forward::forward(state, tunnel, forwarded).await;
         }
 
@@ -640,7 +635,7 @@ fn match_path_mode(path: &str) -> Option<(String, String)> {
 }
 
 /// Warn a tunnel once per session when a request escaped its path prefix,
-/// matching `notifyPrefixEscape` in `relay/src/server.ts`.
+/// sends one advisory per session.
 fn notify_prefix_escape(state: &RelayState, headers: &HeaderMap, request_path: &str) {
     let Some(referer) = headers.get(REFERER).and_then(|value| value.to_str().ok()) else {
         return;

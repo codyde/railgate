@@ -26,10 +26,12 @@ it works end to end.
 
 ## Quick start
 
-Build the Node baseline first:
+The Node baseline is the **`v0.6.0` git tag**, not the current tree (the Node
+packages were removed in 0.7). Check it out separately and build it there:
 
 ```bash
-cd /path/to/railgate
+git worktree add /tmp/railgate-v0.6 v0.6.0
+cd /tmp/railgate-v0.6
 npm ci && npm run build
 mkdir -p bench/results
 ```
@@ -39,8 +41,8 @@ Run the baseline (`--duration 15` is the benchmark setting):
 ```bash
 ./bench/run.sh \
   --label node-baseline \
-  --relay-cmd "PORT=3900 RAILGATE_TOKEN=t BASE_DOMAIN=localhost:3900 PROTOCOL=http node relay/dist/index.js" \
-  --client-cmd "node cli/dist/index.js http 4000 --relay ws://localhost:3900 --token t --subdomain bench" \
+  --relay-cmd "PORT=3900 RAILGATE_TOKEN=t BASE_DOMAIN=localhost:3900 PROTOCOL=http node /tmp/railgate-v0.6/relay/dist/index.js" \
+  --client-cmd "node /tmp/railgate-v0.6/cli/dist/index.js http 4000 --relay ws://localhost:3900 --token t --subdomain bench" \
   --duration 15 \
   --out bench/results/before.json
 ```

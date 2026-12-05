@@ -1,4 +1,4 @@
-//! SQLite tunnel history, ported 1:1 from `relay/src/store.ts`.
+//! SQLite tunnel history.
 //!
 //! `rusqlite` is synchronous, so the connection lives on a dedicated thread and
 //! every call is a message. Nothing blocks the tokio reactor.

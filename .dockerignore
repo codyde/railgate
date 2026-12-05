@@ -10,7 +10,6 @@ node_modules
 **/*.tsbuildinfo
 
 # Not needed by the relay image
-cli
 
 # Rust build output (cargo-chef builds inside the image)
 target

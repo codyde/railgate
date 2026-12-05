@@ -1,9 +1,8 @@
 //! Dashboard page and the JSON document behind `GET /_railgate/api/tunnels`.
-//! Field names match `relay/src/dashboard.ts` (`DashboardData`) exactly.
 
 use serde::{Deserialize, Serialize};
 
-/// Copied verbatim from `relay/src/dashboard.ts`.
+/// Static dashboard asset.
 pub(crate) const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 
 #[derive(Debug, Serialize, Deserialize)]
