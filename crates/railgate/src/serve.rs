@@ -8,7 +8,7 @@
 pub async fn run() -> anyhow::Result<()> {
     println!("relay not yet linked");
     println!(
-        "  (this build was compiled without the `relay` feature; rebuild with --features relay)"
+        "  (this build used --no-default-features; rebuild without it to enable `railgate serve`)"
     );
     Ok(())
 }
