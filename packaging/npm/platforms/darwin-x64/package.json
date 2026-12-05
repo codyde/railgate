@@ -1,0 +1,15 @@
+{
+  "name": "@railgate/cli-darwin-x64",
+  "version": "2.0.0-alpha.0",
+  "description": "railgate v2 native binary for macOS x64.",
+  "os": ["darwin"],
+  "cpu": ["x64"],
+  "files": ["bin"],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT"
+}

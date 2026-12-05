@@ -1,0 +1,77 @@
+# railgate v2 relay image.
+#
+# Static musl build -> distroless/static, so the runtime image contains nothing
+# but the binary, /etc/passwd for the nonroot user, and CA certificates.
+#
+# Build:
+#   docker build -f Dockerfile.relay -t railgate-relay .
+#
+# Multi-arch:
+#   docker buildx build -f Dockerfile.relay \
+#     --platform linux/amd64,linux/arm64 -t ghcr.io/codyde/railgate-relay:v2 .
+#
+# The `relay` feature is required for `railgate serve`; the client commands are
+# always compiled in. See docs/v2/RELEASING.md.
+
+# ---------------------------------------------------------------------------
+# planner: turn the workspace into a cargo-chef recipe (dependency manifest)
+# ---------------------------------------------------------------------------
+FROM rust:1-alpine AS chef
+
+# rusqlite uses `bundled`, so it needs a C compiler; ring (via rustls) also
+# compiles C. `build-base` brings gcc/musl-dev/make. `perl` is a conservative
+# addition for ring's build script. Nothing here reaches the runtime image.
+# hadolint ignore=DL3018
+RUN apk add --no-cache build-base perl
+
+# Pin cargo-chef so dependency layers stay reproducible.
+RUN cargo install cargo-chef --locked --version 0.1.78
+
+WORKDIR /src
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+# ---------------------------------------------------------------------------
+# builder: cache dependencies, then compile the real workspace
+# ---------------------------------------------------------------------------
+FROM chef AS builder
+
+# Keep parallel rustc memory bounded; overridable for fast build hosts.
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+
+COPY --from=planner /src/recipe.json /src/recipe.json
+
+# This is the expensive layer. Changing crate sources does not invalidate it.
+RUN cargo chef cook --release --recipe-path recipe.json \
+      --package railgate --features relay
+
+COPY . .
+
+RUN cargo build --release --locked --package railgate --features relay
+
+# Prepare empty /data and /tmp dirs owned by distroless' nonroot uid/gid
+# (65532). distroless has no /tmp, and SQLite may need temp files.
+RUN mkdir -p /out/data /out/tmp
+
+# ---------------------------------------------------------------------------
+# runtime
+# ---------------------------------------------------------------------------
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY --from=builder /src/target/release/railgate /railgate
+COPY --from=builder --chown=65532:65532 /out/data /data
+COPY --from=builder --chown=65532:65532 /out/tmp /tmp
+
+ENV RAILGATE_DATA_DIR=/data
+ENV TMPDIR=/tmp
+ENV PORT=3000
+
+EXPOSE 3000
+
+# numeric form of distroless' `nonroot` user
+USER 65532:65532
+
+ENTRYPOINT ["/railgate", "serve"]
