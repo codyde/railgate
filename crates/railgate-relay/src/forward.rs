@@ -350,7 +350,7 @@ async fn acquire_connection(
 }
 
 /// Standard reverse-proxy headers, matching `addForwardedHeaders` in
-/// `relay/src/server.ts`. Appends to an existing `X-Forwarded-For` chain.
+/// Appends to an existing `X-Forwarded-For` chain.
 pub(crate) fn apply_forwarded_headers(
     headers: &mut HeaderMap,
     original_host: Option<&str>,

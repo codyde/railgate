@@ -366,16 +366,14 @@ pub(crate) async fn handle_internal(
 }
 
 fn evict_local(state: &SharedState, tunnel: &Arc<Tunnel>) {
-    if tunnel.v2.is_none() {
-        if let Some(session) = tunnel.session.upgrade() {
-            session.notify(RelayControl::Notice {
-                message: format!(
-                    "Subdomain \"{}\" was reclaimed by a new tunnel",
-                    tunnel.name
-                ),
-                code: Some("reclaimed".to_string()),
-            });
-        }
+    if let Some(session) = tunnel.session.upgrade() {
+        session.notify(RelayControl::Notice {
+            message: format!(
+                "Subdomain \"{}\" was reclaimed by a new tunnel",
+                tunnel.name
+            ),
+            code: Some("reclaimed".to_string()),
+        });
     }
     state.retire_tunnel(tunnel, "subdomain reclaimed");
 }

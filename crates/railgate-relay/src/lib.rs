@@ -28,7 +28,6 @@ mod session;
 mod state;
 mod tcp;
 mod tls;
-mod v2;
 
 /// Per-connection hyper HTTP/1.1 read/write buffer cap. Hyper defaults to
 /// ~417 KiB per direction; with one connection per direction per tunnel this

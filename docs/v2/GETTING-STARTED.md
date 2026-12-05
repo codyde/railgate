@@ -5,9 +5,8 @@ a relay (`railgate serve`) or act as a tunnel client (`railgate http`, `tcp`,
 `connect`, `up`). Hosting providers such as Railway and DNS providers such as
 Cloudflare and Namecheap are plugins.
 
-> **Alpha.** This is the `0.7.0-alpha.1` Rust binary. The npm wrapper for v2 is
-> prepared but **not published yet** — `npm install -g railgate` still installs
-> the v0.6 Node CLI. Build v2 from source for now.
+> **Alpha.** This is the `0.7.0-alpha.1` Rust binary. The npm wrapper is
+> prepared but **not published yet**. Build from source for now.
 
 ## Install from source
 
@@ -87,14 +86,8 @@ railgate setup --manual
 You are prompted for the relay URL (for example `https://relay.example.com`
 or `http://localhost:3000`) and the token. Leave the token empty only if the
 relay runs in open mode. The CLI verifies `/_railgate/whoami` before saving.
-A protocol-2 (v0.6 Node) relay is an error, not a warning: the v2 client only
-speaks protocol 3, so tunnel commands cannot work against it. Setup prints:
-
-> This relay runs railgate v0.6 (protocol 2). The v2 CLI needs a v2 relay —
-> upgrade the relay (see docs/v2/MIGRATING.md) or keep using `npx railgate@0.6`.
-
-It only saves the config if you explicitly confirm “Save this legacy relay
-anyway?”; the default is to leave the config untouched.
+A relay older than 0.7 (protocol 2) is rejected: the client only speaks
+protocol 3. Upgrade the relay and retry.
 
 A manual relay has no hosting provider attached, so `railgate domain` and
 `railgate connect railway://...` are unavailable. Bind custom domains in your
@@ -360,4 +353,4 @@ IPv4 whitelisted. Details and safety notes are in [PLUGINS.md](PLUGINS.md).
   environment variables, TCP ports, `connect` security and TLS.
 - [PLUGINS.md](PLUGINS.md) — provider/DNS plugins, Railway, Cloudflare,
   Namecheap, and writing your own plugin.
-- [MIGRATING.md](MIGRATING.md) — moving from the v0.6 Node CLI.
+- [MIGRATING.md](MIGRATING.md) — a short note for people coming from 0.6.

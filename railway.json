@@ -2,13 +2,12 @@
   "$schema": "https://railway.com/railway.schema.json",
   "build": {
     "builder": "DOCKERFILE",
-    "dockerfilePath": "relay/Dockerfile",
+    "dockerfilePath": "Dockerfile.relay",
     "watchPatterns": [
-      "relay/**",
-      "shared/**",
-      "package.json",
-      "tsconfig.base.json",
-      "relay/Dockerfile",
+      "Cargo.toml",
+      "Cargo.lock",
+      "crates/**",
+      "Dockerfile.relay",
       "railway.json"
     ]
   },

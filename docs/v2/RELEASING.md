@@ -2,18 +2,17 @@
 
 v2 is a Rust workspace producing **one** `railgate` binary (relay + client) plus
 two Rust plugin binaries (`railgate-cloudflare`, `railgate-namecheap`) and one
-Node plugin (`railgate-railway`). The v0.6 Node packages in `relay/`, `cli/` and
-`shared/` keep shipping from the existing pipelines until v2 is released.
+Node plugin (`railgate-railway`). The v0.6 Node packages have been removed from
+this tree; the `v0.6.0` tag is the historical/benchmark baseline.
 
 ## Tag scheme (important)
 
 | Tag | Workflow | Purpose |
 |---|---|---|
-| `v*` (e.g. `v0.6.2`) | `.github/workflows/release.yml` | Existing Node release: `ghcr.io/codyde/railgate-relay:latest` |
+| `v*` (e.g. `v0.6.2`) | legacy v0.6 pipelines | Historical Node releases; do not use for 0.7 |
 | `rust-v*` (e.g. `rust-v0.7.0-alpha.1`) | `.github/workflows/release-v2.yml` | v2 Rust binaries, draft GitHub release, v2 image, npm tarballs |
 
-Never tag a v2 release as plain `v*`; it would trigger the Node workflow and
-(among other things) move the `:latest` image and publish the v0.6 CLI.
+Never tag a 0.7 release as plain `v*`; use `rust-v*`.
 
 ## CI
 
@@ -110,7 +109,6 @@ Observed sizes (local Docker, uncompressed):
 
 | Image | Size |
 |---|---|
-| Node relay (`relay/Dockerfile`, node:20-slim), real build | **251 MB** |
 | v2 Rust relay (`Dockerfile.relay`), stand-in binary | **4.72 MB** |
 
 The Rust figure is with a stand-in `railgate` binary (2.5 MB, `static-pie`,
@@ -190,10 +188,8 @@ approved:
    resolves to a wrapper whose binaries do not exist yet.
 4. Publish with `--access public` (the workflow already does).
 
-The wrapper intentionally reuses the name `railgate`, taking over from the
-v0.6 Node CLI at the next major. Until then the two must not publish
-conflicting versions: v0.6 continues to use `cli/package.json`, v2 uses
-`packaging/npm/package.json`.
+The wrapper intentionally reuses the name `railgate`. The 0.6 Node package is
+no longer part of this tree; 0.7 publishes from `packaging/npm/package.json`.
 
 ## Validation performed on this branch
 

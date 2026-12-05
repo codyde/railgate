@@ -5,9 +5,9 @@ reaches private services (such as a Railway private network) from your laptop.
 v2 is a Rust rewrite: one `railgate` binary runs either the relay
 (`railgate serve`) or the client, and hosting/DNS providers are plugins.
 
-> **Alpha — `0.7.0-alpha.1`.** The v2 npm wrapper is prepared but not
-> published; `npm install -g railgate` still installs the v0.6 Node CLI. Build
-> from source for now. Commands, config and plugin protocol may still change.
+> **Alpha — `0.7.0-alpha.1`.** The npm wrapper is prepared but not published.
+> Build from source for now. Commands, config and plugin protocol may still
+> change.
 
 ## Quick start from source
 
@@ -47,6 +47,6 @@ RAILGATE_TOKEN=... BASE_DOMAIN=relay.example.com railgate serve
   TCP ports, `connect` allowlist, trusted proxies, TLS/path mode.
 - [PLUGINS.md](PLUGINS.md) — plugin discovery and protocol, Railway,
   Cloudflare, Namecheap, and writing your own plugin.
-- [MIGRATING.md](MIGRATING.md) — upgrading from the v0.6 Node CLI and config.
+- [MIGRATING.md](MIGRATING.md) — a short note for people coming from 0.6.
 - [DESIGN.md](DESIGN.md) — protocol and architecture.
 - [RELEASING.md](RELEASING.md) — release engineering.

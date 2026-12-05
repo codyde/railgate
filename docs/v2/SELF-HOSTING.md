@@ -207,7 +207,7 @@ These are read by `RelayConfig::from_env()` at startup. Boolean values accept
 The relay version reported by `/_railgate/whoami` comes from the binary itself.
 
 If the SQLite file cannot be opened, the relay still starts and falls back to
-in-memory history, matching the v0.6 Node relay.
+in-memory history.
 
 ## TCP port ranges
 
