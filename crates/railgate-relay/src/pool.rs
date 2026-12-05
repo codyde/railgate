@@ -11,7 +11,12 @@ use hyper::client::conn::http1::SendRequest;
 
 use crate::body::ReqBody;
 
-const MAX_IDLE_PER_TUNNEL: usize = 16;
+/// Keep enough idle connections to cover realistic visitor concurrency: a
+/// checkout miss costs a new yamux stream, a `StreamOpen` frame, a TCP connect
+/// to the local app and an HTTP/1.1 handshake. Each idle connection is cheap
+/// (a yamux stream plus a socket), so 64 costs a few hundred KiB per tunnel
+/// while avoiding that churn at c=50.
+const MAX_IDLE_PER_TUNNEL: usize = 64;
 const IDLE_TTL: Duration = Duration::from_secs(30);
 
 struct Idle {

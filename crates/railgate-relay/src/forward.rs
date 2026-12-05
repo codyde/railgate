@@ -65,7 +65,7 @@ pub(crate) fn text_response(status: StatusCode, message: &str) -> Response<RespB
 pub(crate) async fn forward(
     state: SharedState,
     tunnel: Arc<Tunnel>,
-    req: ForwardRequest,
+    mut req: ForwardRequest,
 ) -> Response<RespBody> {
     // Single visitor-protection gate for every HTTP/WebSocket request.
     if let Some(response) = tunnel.access.check_http(
@@ -79,7 +79,6 @@ pub(crate) async fn forward(
 
     let started = Instant::now();
     let method_str = req.method.to_string();
-    let path_str = req.path.clone();
     let metrics = state.metrics.clone();
     let access_log = state.cfg.access_log_json.then(|| body::AccessLogContext {
         client_ip: req.peer.map(|peer| peer.ip().to_string()),
@@ -96,7 +95,8 @@ pub(crate) async fn forward(
         .get(HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let mut headers = req.headers.clone();
+    // The inbound request is consumed here; move the map instead of cloning it.
+    let mut headers = std::mem::take(&mut req.headers);
     apply_forwarded_headers(
         &mut headers,
         original_host.as_deref(),
@@ -135,6 +135,15 @@ pub(crate) async fn forward(
     );
     let request_body: ReqBody = limited.boxed();
 
+    let uri = match req.path.parse::<http::Uri>() {
+        Ok(uri) => uri,
+        Err(_) => {
+            return text_response(StatusCode::BAD_REQUEST, "Bad request path\n");
+        }
+    };
+    // `req.path` is no longer needed; move it into the request log.
+    let path_str = req.path;
+
     // ── Pick a pooled connection or open a new mux stream. ──
     let mut sender = match acquire_connection(&tunnel, req.peer.as_ref()).await {
         Ok(sender) => sender,
@@ -144,12 +153,6 @@ pub(crate) async fn forward(
         }
     };
 
-    let uri = match req.path.parse::<http::Uri>() {
-        Ok(uri) => uri,
-        Err(_) => {
-            return text_response(StatusCode::BAD_REQUEST, "Bad request path\n");
-        }
-    };
     let mut outbound = Request::new(request_body);
     *outbound.method_mut() = req.method.clone();
     *outbound.version_mut() = Version::HTTP_11;
@@ -372,16 +375,29 @@ pub(crate) fn apply_forwarded_headers(
         return;
     };
 
-    let prior = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let chain = if prior.is_empty() {
-        ip.clone()
-    } else {
-        format!("{prior}, {ip}")
+    // Common case: no inbound X-Forwarded-For. Avoid collecting/joining a
+    // vector for every request.
+    let chain = match headers.get_all("x-forwarded-for").iter().count() {
+        0 => ip.clone(),
+        1 => headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(|prior| format!("{prior}, {ip}"))
+            .unwrap_or_else(|| ip.clone()),
+        _ => {
+            let prior = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if prior.is_empty() {
+                ip.clone()
+            } else {
+                format!("{prior}, {ip}")
+            }
+        }
     };
     if let Ok(value) = HeaderValue::from_str(&chain) {
         headers.insert("x-forwarded-for", value);

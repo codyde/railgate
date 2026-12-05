@@ -465,9 +465,12 @@ async fn accept_v3(
     tokio::spawn(async move {
         match upgrade.await {
             Ok(upgraded) => {
-                let stream =
-                    WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
-                        .await;
+                let stream = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    Role::Server,
+                    Some(railgate_proto::tunnel_ws_config()),
+                )
+                .await;
                 session::run_session(state, principal, WsByteStream::new(stream), Some(client_ip))
                     .await;
             }

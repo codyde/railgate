@@ -905,7 +905,12 @@ where
         Ok(connector) => connector,
         Err(err) => return Err(AttemptError::Fatal(err.to_string())),
     };
-    let connect = connect_async_tls_with_config(request, None, true, connector);
+    let connect = connect_async_tls_with_config(
+        request,
+        Some(railgate_proto::tunnel_ws_config()),
+        true,
+        connector,
+    );
     let (ws, _response) = tokio::select! {
         _ = &mut *shutdown => return Err(AttemptError::Shutdown),
         result = connect => match result {
@@ -982,6 +987,11 @@ where
             }
             RelayControl::RequestLog(log) => {
                 let _ = events.send(ClientEvent::Request(log)).await;
+            }
+            RelayControl::RequestLogs { logs } => {
+                for log in logs {
+                    let _ = events.send(ClientEvent::Request(log)).await;
+                }
             }
         }
     };
@@ -1060,7 +1070,24 @@ async fn read_relay_control<R>(reader: &mut R) -> Result<Option<RelayControl>, F
 where
     R: AsyncRead + Unpin,
 {
-    read_frame::<_, RelayControl>(reader).await
+    let Some(body) = railgate_proto::read_frame_bytes(reader).await? else {
+        return Ok(None);
+    };
+    // Request-log batches are the only high-frequency control frame. Parsing
+    // them straight into their payload skips serde's internally-tagged-enum
+    // buffering (a `Content` tree per field), which callgrind showed at ~22%
+    // of client instructions under load. Any other frame, including a single
+    // RequestLog, takes the normal decoder.
+    if body.starts_with(br#"{"type":"request-logs""#) {
+        #[derive(serde::Deserialize)]
+        struct RawLogs {
+            logs: Vec<RequestLog>,
+        }
+        if let Ok(raw) = serde_json::from_slice::<RawLogs>(&body) {
+            return Ok(Some(RelayControl::RequestLogs { logs: raw.logs }));
+        }
+    }
+    Ok(Some(serde_json::from_slice::<RelayControl>(&body)?))
 }
 
 async fn control_loop(
@@ -1107,6 +1134,11 @@ async fn control_loop(
                             }
                             RelayControl::RequestLog(log) => {
                                 let _ = events.send(ClientEvent::Request(log)).await;
+                            }
+                            RelayControl::RequestLogs { logs } => {
+                                for log in logs {
+                                    let _ = events.send(ClientEvent::Request(log)).await;
+                                }
                             }
                             RelayControl::Error { message, code, tunnel_id } => {
                                 let _ = events

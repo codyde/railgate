@@ -1,25 +1,31 @@
 //! Present a WebSocket as an ordered byte stream (tokio `AsyncRead` +
-//! `AsyncWrite`). Each write becomes one binary message; reads concatenate
-//! binary message payloads. Text messages are ignored; ping/pong are handled
-//! by tungstenite while the stream is polled.
+//! `AsyncWrite`). Writes are coalesced: bytes stay in an internal buffer until
+//! a flush (or until the buffer reaches [`MAX_WRITE`]), then go out as one
+//! binary message. yamux writes one frame header and one payload per frame;
+//! without coalescing each became its own WebSocket message (frame header,
+//! masking, allocation) even though only one wire write was needed. Reads
+//! concatenate binary message payloads; text messages are ignored and
+//! ping/pong are handled by tungstenite while the stream is polled.
 
 use std::io;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
-/// Largest single WebSocket message we emit. yamux frames are far smaller,
-/// so this only bounds pathological writes.
-const MAX_WRITE: usize = 256 * 1024;
+/// Largest single WebSocket message we emit, and the threshold at which a
+/// write is sent without waiting for a flush. This bounds buffered bytes per
+/// stream while keeping bulk transfers in few messages.
+const MAX_WRITE: usize = 64 * 1024;
 
 pub struct WsByteStream<S> {
     inner: WebSocketStream<S>,
     pending: Bytes,
+    out: BytesMut,
     eof: bool,
 }
 
@@ -28,6 +34,7 @@ impl<S> WsByteStream<S> {
         Self {
             inner,
             pending: Bytes::new(),
+            out: BytesMut::new(),
             eof: false,
         }
     }
@@ -82,24 +89,47 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(to_io)?;
+        if self.out.len() >= MAX_WRITE {
+            ready!(self.as_mut().poll_send(cx))?;
+        }
         let n = buf.len().min(MAX_WRITE);
-        Pin::new(&mut self.inner)
-            .start_send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))
-            .map_err(to_io)?;
+        self.out.extend_from_slice(&buf[..n]);
         Poll::Ready(Ok(n))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_send(cx))?;
         Pin::new(&mut self.inner).poll_flush(cx).map_err(to_io)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match ready!(self.as_mut().poll_send(cx)) {
+            Ok(()) => {}
+            Err(e) => return Poll::Ready(Err(e)),
+        }
         match ready!(Pin::new(&mut self.inner).poll_close(cx)) {
             Ok(()) | Err(WsError::ConnectionClosed) | Err(WsError::AlreadyClosed) => {
                 Poll::Ready(Ok(()))
             }
             Err(e) => Poll::Ready(Err(to_io(e))),
         }
+    }
+}
+
+impl<S> WsByteStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Emit the buffered bytes as one binary message, if any.
+    fn poll_send(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.out.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(to_io)?;
+        let payload = self.out.split().freeze();
+        Pin::new(&mut self.inner)
+            .start_send(Message::Binary(payload))
+            .map_err(to_io)?;
+        Poll::Ready(Ok(()))
     }
 }

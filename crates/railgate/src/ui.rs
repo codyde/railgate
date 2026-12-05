@@ -155,13 +155,23 @@ pub fn format_elapsed(elapsed: Duration) -> String {
 }
 
 /// One request log line: `  12:00:00  200 GET /path  12ms`.
-pub fn print_request_log(style: Style, log: &RequestLog, prefix: Option<&str>) {
+///
+/// Writes to a caller-supplied buffered sink: request logs are the highest
+/// frequency output and an unbuffered `println!` costs one write syscall per
+/// proxied request.
+pub fn write_request_log<W: std::io::Write>(
+    out: &mut W,
+    style: Style,
+    log: &RequestLog,
+    prefix: Option<&str>,
+) -> std::io::Result<()> {
     let status = style.status(log.status);
     let duration = style.dim(&format_duration(log.duration_ms));
     let prefix = prefix
         .map(|name| format!("[{}] ", style.cyan(name)))
         .unwrap_or_default();
-    println!(
+    writeln!(
+        out,
         "  {}{}  {} {} {}  {}",
         prefix,
         style.dim(&timestamp()),
@@ -169,7 +179,7 @@ pub fn print_request_log(style: Style, log: &RequestLog, prefix: Option<&str>) {
         log.method,
         log.path,
         duration
-    );
+    )
 }
 
 /// Advisory notice: blank line, yellow `⚠`, blank line (Node parity).

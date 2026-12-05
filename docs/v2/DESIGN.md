@@ -32,7 +32,9 @@ services (e.g. a Railway private network) from your laptop. Hosting providers
 - Both ends wrap it in `WsByteStream` and run `Mux::spawn` (client `Side::Client`, relay `Side::Relay`).
 - Client opens the first stream, writes `StreamOpen::Control`, then `ClientControl::Register`.
   Relay answers `RelayControl::Registered` (or `Error`). Control frames continue for the
-  session: `Ping`/`Pong` (either side, every 15s), `Notice`, `RequestLog`.
+  session: `Ping`/`Pong` (either side, every 15s), `Notice`, `RequestLog`,
+  and the additive `RequestLogs { logs }` batch (the relay coalesces queued
+  logs so request logging costs one control write per batch, not per request).
 - **HTTP tunnel**: for an inbound request the relay takes an idle pooled HTTP/1.1
   connection for that tunnel or opens a new stream (`StreamOpen::Http{tunnel,peer}`)
   and runs a hyper HTTP/1.1 *client* over it. The tunnel client pipes the stream's

@@ -21,7 +21,7 @@ pub mod ws;
 
 use serde::{Deserialize, Serialize};
 
-pub use frame::{read_frame, write_frame, FrameError, MAX_FRAME_LEN};
+pub use frame::{read_frame, read_frame_bytes, write_frame, FrameError, MAX_FRAME_LEN};
 pub use mux::{Mux, MuxConfig, MuxIncoming, MuxStream, Side};
 pub use ws::WsByteStream;
 
@@ -39,6 +39,22 @@ pub const WHOAMI_PATH: &str = "/_railgate/whoami";
 pub const TUNNELS_API_PATH: &str = "/_railgate/api/tunnels";
 /// Reserved subdomain that always serves the dashboard.
 pub const DASHBOARD_SUBDOMAIN: &str = "dashboard";
+
+/// WebSocket read buffer for tunnel sessions.
+///
+/// tungstenite zero-fills its read buffer up to `read_buffer_size` on every
+/// read (`FrameCodec::read_in`), so the 128 KiB default costs a 128 KiB
+/// memset per WebSocket message — far more than a small yamux frame needs.
+/// 16 KiB still covers typical frames in one read and splits bulk frames
+/// (64 KiB) into a handful of reads whose total zero-fill equals the payload.
+pub const WS_READ_BUFFER: usize = 8 * 1024;
+
+/// WebSocket settings shared by the relay and the tunnel client.
+pub fn tunnel_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    config.read_buffer_size = WS_READ_BUFFER;
+    config
+}
 
 /// First frame on every yamux stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,7 +176,18 @@ pub enum RelayControl {
     },
     /// One completed HTTP exchange, emitted by the relay (which sees the
     /// parsed request) so the client can print a request log without parsing.
+    /// Emitted when a log is flushed on its own; under load the relay batches
+    /// them into [`RelayControl::RequestLogs`] instead.
     RequestLog(RequestLog),
+    /// A batch of completed HTTP exchanges. Additive protocol v3 extension:
+    /// the legacy v2 protocol is unaffected, and the v3 client accepts both
+    /// this and the single [`RelayControl::RequestLog`] form.
+    ///
+    /// A struct variant because serde's internally-tagged representation
+    /// cannot serialize a newtype variant wrapping a sequence.
+    RequestLogs {
+        logs: Vec<RequestLog>,
+    },
     Ping {
         nonce: u64,
     },
@@ -219,6 +246,29 @@ mod tests {
         assert_eq!(s, r#"{"type":"http","tunnel":"web","peer":"1.2.3.4"}"#);
         let c: StreamOpen = serde_json::from_str(r#"{"type":"control"}"#).unwrap();
         assert_eq!(c, StreamOpen::Control);
+    }
+
+    #[test]
+    fn relay_control_log_batch_roundtrips() {
+        let log = RequestLog {
+            tunnel: "web".into(),
+            method: "GET".into(),
+            path: "/".into(),
+            status: 200,
+            duration_ms: 1.5,
+            bytes_in: 0,
+            bytes_out: 12,
+        };
+        let msg = RelayControl::RequestLogs {
+            logs: vec![log.clone(), log],
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(
+            json.starts_with(r#"{"type":"request-logs","logs":["#),
+            "{json}"
+        );
+        let back: RelayControl = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
     }
 
     #[test]
