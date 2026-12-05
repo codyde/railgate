@@ -42,8 +42,10 @@ so treat single runs as noise; `bench/run.sh` + interleaving is the method.
 3. **Live verification** before release: Railway deploy/TCP proxy/redeploy via the
    plugin, Cloudflare/Namecheap with real zones, Let's Encrypt staging.
 4. **npm install size** grows 1.1 MB → 11 MB (native binary instead of JS).
-5. **Experimental HTTP fast path** (`RAILGATE_FASTPATH`): see the latest feed post
-   for whether it should default on.
+5. **Raw HTTP passthrough** is the remaining lever for small-request CPU. An
+   experiment replacing only the tunnel-side hyper client (branch
+   `experiment/http-fastpath`) passed every test but cost +10.6% instructions,
+   so it was not merged.
 
 ## Known gaps
 
