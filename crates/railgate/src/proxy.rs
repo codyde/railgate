@@ -194,6 +194,7 @@ pub async fn spawn(
             relay_url,
             token,
             reconnect,
+            ca_file: std::env::var_os("RAILGATE_CA_FILE").map(std::path::PathBuf::from),
         },
         event_tx,
     )?);

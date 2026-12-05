@@ -295,6 +295,8 @@ pub struct ConnectSessionConfig {
     pub relay_url: String,
     pub token: Option<String>,
     pub reconnect: ReconnectPolicy,
+    /// Extra PEM CA to trust for a private/self-signed relay.
+    pub ca_file: Option<PathBuf>,
 }
 
 impl ConnectSessionConfig {
@@ -303,6 +305,7 @@ impl ConnectSessionConfig {
             relay_url: relay_url.into(),
             token: None,
             reconnect: ReconnectPolicy::default(),
+            ca_file: None,
         }
     }
 
@@ -367,6 +370,7 @@ impl ConnectSession {
         let task = tokio::spawn(proxy_session_loop(
             ws_url,
             cfg.token,
+            cfg.ca_file,
             cfg.reconnect,
             dial_rx,
             events,
@@ -422,6 +426,7 @@ impl ConnectSession {
 async fn proxy_session_loop(
     ws_url: String,
     token: Option<String>,
+    ca_file: Option<PathBuf>,
     policy: ReconnectPolicy,
     mut dial_rx: mpsc::Receiver<DialRequest>,
     events: mpsc::Sender<ClientEvent>,
@@ -440,6 +445,7 @@ async fn proxy_session_loop(
         let attempt_result = connect_session(
             &ws_url,
             token.as_deref(),
+            ca_file.as_deref(),
             &mut tunnels,
             &notice_seen,
             &events,
