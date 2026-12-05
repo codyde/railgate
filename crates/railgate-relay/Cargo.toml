@@ -12,6 +12,7 @@ railgate-rewrite.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 bytes.workspace = true
+webpki-roots.workspace = true
 futures.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -28,6 +29,14 @@ sha2.workspace = true
 subtle.workspace = true
 rand.workspace = true
 rusqlite.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rcgen.workspace = true
+instant-acme.workspace = true
+hickory-resolver.workspace = true
+x509-parser.workspace = true
+railgate-plugin.workspace = true
 
 [dev-dependencies]
 railgate-client.workspace = true
@@ -43,3 +52,4 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 bytes.workspace = true
+webpki-roots.workspace = true

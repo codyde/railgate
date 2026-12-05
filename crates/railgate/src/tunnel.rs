@@ -105,6 +105,7 @@ pub async fn run_session(config: SessionConfig) -> Result<i32> {
             token: config.token.clone(),
             tunnels: config.tunnels.clone(),
             reconnect: config.reconnect.clone(),
+            ca_file: std::env::var_os("RAILGATE_CA_FILE").map(std::path::PathBuf::from),
         };
         let shutdown = shutdown_signal(stop_rx.clone());
         let error_tx = tx.clone();
@@ -136,6 +137,7 @@ pub async fn run_session(config: SessionConfig) -> Result<i32> {
             target: spec.address.clone(),
             listen: spec.listen,
             reconnect: config.reconnect.clone(),
+            ca_file: std::env::var_os("RAILGATE_CA_FILE").map(std::path::PathBuf::from),
         };
         let shutdown = shutdown_signal(stop_rx.clone());
         let error_tx = tx.clone();

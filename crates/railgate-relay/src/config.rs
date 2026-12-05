@@ -30,6 +30,21 @@ pub struct RelayConfig {
     /// Print one JSON access log line per completed HTTP exchange
     /// (`RAILGATE_ACCESS_LOG=json`).
     pub access_log_json: bool,
+    /// Static TLS certificate PEM (`RAILGATE_TLS_CERT`).
+    pub tls_cert: Option<PathBuf>,
+    /// Static TLS private key PEM (`RAILGATE_TLS_KEY`).
+    pub tls_key: Option<PathBuf>,
+    /// Optional plain-HTTP listener that redirects to HTTPS.
+    pub http_redirect_port: Option<u16>,
+    /// ACME DNS-01 provider, e.g. `dns:cloudflare` (`RAILGATE_ACME`).
+    pub acme: Option<String>,
+    pub acme_email: Option<String>,
+    pub acme_directory: Option<String>,
+    /// Extra CA PEM for the ACME directory (Pebble/private CA testing).
+    pub acme_ca_file: Option<PathBuf>,
+    pub acme_propagation_timeout: Duration,
+    /// Base data directory (ACME cache, SQLite default).
+    pub data_dir: Option<PathBuf>,
     /// Public host tunnels are served under, e.g. `tunnels.example.com` or
     /// `localhost:3000`.
     pub base_domain: String,
@@ -67,6 +82,15 @@ impl Default for RelayConfig {
             self_addr: None,
             metrics_public: false,
             access_log_json: false,
+            tls_cert: None,
+            tls_key: None,
+            http_redirect_port: None,
+            acme: None,
+            acme_email: None,
+            acme_directory: None,
+            acme_ca_file: None,
+            acme_propagation_timeout: Duration::from_secs(120),
+            data_dir: None,
             base_domain: "localhost:3000".to_string(),
             protocol: "http".to_string(),
             max_body_bytes: 100 * 1024 * 1024,
@@ -158,6 +182,20 @@ impl RelayConfig {
             access_log_json: env_string("RAILGATE_ACCESS_LOG")
                 .map(|value| value.eq_ignore_ascii_case("json"))
                 .unwrap_or(false),
+            tls_cert: env_string("RAILGATE_TLS_CERT").map(PathBuf::from),
+            tls_key: env_string("RAILGATE_TLS_KEY").map(PathBuf::from),
+            http_redirect_port: env_string("RAILGATE_HTTP_REDIRECT_PORT")
+                .and_then(|value| value.parse().ok()),
+            acme: env_string("RAILGATE_ACME"),
+            acme_email: env_string("RAILGATE_ACME_EMAIL"),
+            acme_directory: env_string("RAILGATE_ACME_DIRECTORY"),
+            acme_ca_file: env_string("RAILGATE_ACME_CA_FILE").map(PathBuf::from),
+            acme_propagation_timeout: Duration::from_secs(
+                env_string("RAILGATE_ACME_PROPAGATION_TIMEOUT_SECS")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(120),
+            ),
+            data_dir: env_string("RAILGATE_DATA_DIR").map(PathBuf::from),
             base_domain,
             protocol,
             max_body_bytes,

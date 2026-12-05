@@ -2,8 +2,10 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -19,7 +21,8 @@ use railgate_proto::{
     WsByteStream, DASHBOARD_SUBDOMAIN, TUNNELS_API_PATH, V2_CONNECT_PATH, V3_CONNECT_PATH,
     WHOAMI_PATH,
 };
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -51,9 +54,29 @@ pub async fn serve_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let acme_paths = crate::acme::ensure_certificate(&cfg).await?;
+    let tls = match acme_paths {
+        Some((cert, key)) => Some(crate::tls::TlsState::from_paths(cert, key)?),
+        None => crate::tls::TlsState::from_config(&cfg)?,
+    };
+    let mut cfg = cfg;
+    if let Some(tls) = &tls {
+        cfg.protocol = "https".to_string();
+        let base = cfg
+            .base_domain
+            .split(':')
+            .next()
+            .unwrap_or(&cfg.base_domain);
+        cfg.wildcard_tls = tls.covers_wildcard(base);
+    }
     let tokens = TokenSet::load(&cfg)?;
     let peers = crate::peers::PeerRegistry::from_config(&cfg).await?;
     let store = StoreHandle::open(cfg.db_path.as_deref());
+    let redirect_port = cfg.http_redirect_port;
+    let https_port = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(cfg.port);
     let state = Arc::new(RelayState::new(cfg, store, tokens, peers));
 
     tracing::info!(
@@ -62,6 +85,24 @@ where
         open_mode = state.is_open(),
         "railgate relay listening"
     );
+
+    if let Some(tls) = &tls {
+        tls.spawn_reload(state.shutdown.clone());
+        if state.cfg.acme.is_some() {
+            crate::acme::spawn_renewal(state.cfg.clone(), tls.clone(), state.shutdown.clone());
+        }
+    }
+    if let (Some(port), Some(_)) = (redirect_port, tls.as_ref()) {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(redirect_listener) => {
+                let token = state.shutdown.clone();
+                tokio::spawn(async move {
+                    crate::tls::serve_redirect(redirect_listener, https_port, token).await;
+                });
+            }
+            Err(err) => tracing::warn!(port, error = %err, "HTTP redirect listener failed"),
+        }
+    }
 
     let mut shutdown = std::pin::pin!(shutdown);
     let mut connections = JoinSet::new();
@@ -77,8 +118,20 @@ where
                         // plus the peer's delayed ACK adds ~40 ms per exchange.
                         let _ = stream.set_nodelay(true);
                         let state = state.clone();
+                        let tls = tls.clone();
                         connections.spawn(async move {
-                            serve_connection(state, stream, peer).await;
+                            let io = if let Some(tls) = tls {
+                                match tls.acceptor().accept(stream).await {
+                                    Ok(stream) => ConnIo::Tls(Box::new(stream)),
+                                    Err(err) => {
+                                        tracing::debug!(error = %err, "TLS handshake failed");
+                                        return;
+                                    }
+                                }
+                            } else {
+                                ConnIo::Plain(stream)
+                            };
+                            serve_connection(state, io, peer).await;
                         });
                     }
                     Err(err) => {
@@ -113,6 +166,7 @@ where
     while connections.join_next().await.is_some() {}
 
     state.store.dispose().await;
+    state.shutdown.cancel();
     tracing::info!("railgate relay stopped");
     Ok(())
 }
@@ -158,7 +212,7 @@ async fn join(task: tokio::task::JoinHandle<anyhow::Result<()>>) -> anyhow::Resu
     }
 }
 
-async fn serve_connection(state: SharedState, stream: tokio::net::TcpStream, peer: SocketAddr) {
+async fn serve_connection(state: SharedState, stream: ConnIo, peer: SocketAddr) {
     let service = service_fn(move |req: Request<Incoming>| {
         let state = state.clone();
         async move { Ok::<_, Infallible>(route(state, req, peer).await) }
@@ -584,4 +638,53 @@ fn notify_prefix_escape(state: &RelayState, headers: &HeaderMap, request_path: &
             message,
             code: Some("path-escape".to_string()),
         });
+}
+
+/// Plain or TLS visitor connection. TLS is per-connection; the listener is
+/// shared.
+enum ConnIo {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+}
+
+impl Unpin for ConnIo {}
+
+impl AsyncRead for ConnIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ConnIo::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            ConnIo::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ConnIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ConnIo::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            ConnIo::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ConnIo::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            ConnIo::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ConnIo::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            ConnIo::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
 }

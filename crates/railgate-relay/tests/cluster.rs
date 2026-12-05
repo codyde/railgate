@@ -122,6 +122,7 @@ async fn three_replicas_forward_http_websocket_path_mode_and_cluster_dashboard()
         token: None,
         tunnels: vec![LocalTunnel::http("web", upstream.to_string()).with_name("cluster-web")],
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
     let tunnels = wait_registered(&mut client.events).await;
     assert_eq!(tunnels[0].name, "cluster-web");
