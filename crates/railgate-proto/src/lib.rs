@@ -150,7 +150,13 @@ pub enum RelayControl {
     },
     /// One completed HTTP exchange, emitted by the relay (which sees the
     /// parsed request) so the client can print a request log without parsing.
+    /// Emitted when a log is flushed on its own; under load the relay batches
+    /// them into [`RelayControl::RequestLogs`] instead.
     RequestLog(RequestLog),
+    /// A batch of completed HTTP exchanges. Additive protocol v3 extension:
+    /// the legacy v2 protocol is unaffected, and the v3 client accepts both
+    /// this and the single [`RelayControl::RequestLog`] form.
+    RequestLogs(Vec<RequestLog>),
     Ping {
         nonce: u64,
     },

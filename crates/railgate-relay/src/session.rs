@@ -496,11 +496,51 @@ async fn cleanup(
     // exiting. Dropping all senders happens as retired tunnels release them.
 }
 
+/// Maximum request logs per batched control frame. Under load the queue is
+/// never empty, so one frame carries as many as this and the remaining logs
+/// ride the next tick; this bounds serialization latency and memory.
+const MAX_LOG_BATCH: usize = 64;
+
 async fn control_writer<W>(mut sink: W, mut rx: mpsc::Receiver<RelayControl>)
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some(message) = rx.recv().await {
+    let mut pending: Option<RelayControl> = None;
+    loop {
+        let message = match pending.take() {
+            Some(message) => message,
+            None => match rx.recv().await {
+                Some(message) => message,
+                None => break,
+            },
+        };
+        // Request logs are advisory and extremely frequent (one per proxied
+        // request). Coalesce whatever is already queued into one frame so the
+        // control stream costs one yamux/WebSocket write per batch, not per
+        // request. Nothing is delayed: an idle session still writes a single
+        // log immediately.
+        let message = match message {
+            RelayControl::RequestLog(log) => {
+                let mut logs = Vec::with_capacity(8);
+                logs.push(log);
+                while logs.len() < MAX_LOG_BATCH {
+                    match rx.try_recv() {
+                        Ok(RelayControl::RequestLog(log)) => logs.push(log),
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if logs.len() == 1 {
+                    RelayControl::RequestLog(logs.pop().expect("one log"))
+                } else {
+                    RelayControl::RequestLogs(logs)
+                }
+            }
+            other => other,
+        };
         if write_frame(&mut sink, &message).await.is_err() {
             break;
         }
