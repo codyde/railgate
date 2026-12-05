@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // Build and stage the railgate v2 npm packages.
 //
-//   node packaging/npm/build.mjs <version> <artifacts-dir>
+//   node packaging/npm/build.mjs <version> <artifacts-dir> [platform-dir]
+//
+// With no platform argument all five platform packages are staged. Pass one
+// platform directory (e.g. linux-x64) for a local single-platform test.
 //
 // <artifacts-dir> must contain one directory per Rust target:
 //
@@ -32,7 +35,7 @@ import { fileURLToPath } from "node:url";
 const templateRoot = fileURLToPath(new URL(".", import.meta.url));
 const repoRoot = path.resolve(templateRoot, "../..");
 
-const [version, artifactsArg] = process.argv.slice(2);
+const [version, artifactsArg, platformFilter] = process.argv.slice(2);
 if (!version || !artifactsArg) {
   console.error("usage: node packaging/npm/build.mjs <version> <artifacts-dir>");
   process.exit(2);
@@ -106,6 +109,10 @@ if (!existsSync(pluginSource)) {
   process.exit(1);
 }
 mkdirSync(pluginDestDir, { recursive: true });
+// The wrapper package is ESM ("type": "module"), but the Railway plugin bundle
+// is CommonJS. A nested package.json keeps Node from treating the extensionless
+// plugin as ESM (`require is not defined`).
+writeJson(path.join(pluginDestDir, "package.json"), { type: "commonjs" });
 let pluginBundle = readFileSync(pluginSource, "utf8");
 if (!pluginBundle.startsWith("#!")) {
   pluginBundle = `#!/usr/bin/env node\n${pluginBundle}`;
@@ -114,7 +121,19 @@ writeFileSync(pluginDest, pluginBundle);
 chmodSync(pluginDest, 0o755);
 
 // --- platform packages -----------------------------------------------------
-for (const platform of PLATFORMS) {
+const selectedPlatforms = platformFilter
+  ? PLATFORMS.filter((platform) => platform.dir === platformFilter)
+  : PLATFORMS;
+if (selectedPlatforms.length === 0) {
+  console.error(
+    `unknown platform directory: ${platformFilter}. Expected one of: ${PLATFORMS.map(
+      (platform) => platform.dir
+    ).join(", ")}`
+  );
+  process.exit(2);
+}
+
+for (const platform of selectedPlatforms) {
   const platformTemplate = path.join(templateRoot, "platforms", platform.dir);
   const platformPkg = mustReadJson(path.join(platformTemplate, "package.json"));
   platformPkg.version = version;
@@ -141,7 +160,7 @@ for (const platform of PLATFORMS) {
 
 // --- npm pack --------------------------------------------------------------
 const packages = [
-  ...PLATFORMS.map((platform) => path.join(stageDir, platform.dir)),
+  ...selectedPlatforms.map((platform) => path.join(stageDir, platform.dir)),
   wrapperDir,
 ];
 
