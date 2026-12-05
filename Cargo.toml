@@ -7,6 +7,7 @@ members = [
   "crates/railgate-client",
   "crates/railgate-plugin",
   "crates/railgate",
+  "crates/railgate-cloudflare",
 ]
 
 [workspace.package]
@@ -47,6 +48,7 @@ sha2 = "0.10"
 subtle = "2"
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.33", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [profile.release]
 lto = "thin"
