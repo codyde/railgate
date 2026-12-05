@@ -24,7 +24,7 @@ use clap::{Args, Parser, Subcommand};
 use railgate_client::LocalTunnel;
 use railgate_proto::TunnelKind;
 
-use crate::tunnel::{ConnectSpec, SessionConfig};
+use crate::tunnel::{ConnectSpec, SessionConfig, SummaryMode};
 use crate::ui::Style;
 
 #[derive(Debug, Parser)]
@@ -264,6 +264,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 combined: false,
                 panel_title: "railgate tunnel active",
                 reconnect: tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
+                summary: SummaryMode::Requests,
             };
             tunnel::run_session(config).await
         }
@@ -294,6 +295,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 combined: false,
                 panel_title: "railgate tunnel active",
                 reconnect: tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
+                summary: SummaryMode::Connections,
             };
             tunnel::run_session(config).await
         }
@@ -321,6 +323,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 combined: false,
                 panel_title: "railgate connect active",
                 reconnect: tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
+                summary: SummaryMode::Connections,
             };
             tunnel::run_session(config).await
         }
@@ -395,6 +398,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 combined: true,
                 panel_title: "railgate tunnels active",
                 reconnect: tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
+                summary: SummaryMode::Requests,
             };
             tunnel::run_session(config).await
         }

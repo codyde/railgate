@@ -18,8 +18,17 @@ use tokio::sync::{mpsc, watch};
 
 use crate::ui::{
     format_elapsed, print_fatal, print_info, print_notice, print_panel, print_request_log,
-    print_success, print_warning, tunnel_urls, Spinner, Style,
+    print_success, print_warning, timestamp, tunnel_urls, Spinner, Style,
 };
+
+/// What the Ctrl+C summary counts for this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryMode {
+    /// HTTP request exchanges (also used by `up`).
+    Requests,
+    /// Accepted TCP/connect connections.
+    Connections,
+}
 
 /// One reverse-connect listener in a session.
 #[derive(Debug, Clone)]
@@ -45,6 +54,7 @@ pub struct SessionConfig {
     pub combined: bool,
     pub panel_title: &'static str,
     pub reconnect: ReconnectPolicy,
+    pub summary: SummaryMode,
 }
 
 impl SessionConfig {
@@ -193,6 +203,7 @@ async fn shutdown_signal(mut rx: watch::Receiver<bool>) {
 struct Stats {
     start: Option<Instant>,
     requests: u64,
+    connections: u64,
 }
 
 #[derive(Debug)]
@@ -202,6 +213,7 @@ struct PanelState {
     listening: BTreeMap<String, SocketAddr>,
     /// Local forwarding targets by tunnel id, for the panel.
     targets: BTreeMap<String, String>,
+    registered: bool,
     printed: bool,
 }
 
@@ -216,6 +228,7 @@ struct Renderer {
     expected_connects: Vec<ConnectSpec>,
     panel: PanelState,
     stats: Stats,
+    summary: SummaryMode,
     fatal: bool,
     connected_once: bool,
     registered_once: bool,
@@ -241,9 +254,11 @@ impl Renderer {
                     .iter()
                     .map(|tunnel| (tunnel.spec.id.clone(), tunnel.target.clone()))
                     .collect(),
+                registered: false,
                 printed: false,
             },
             stats: Stats::default(),
+            summary: config.summary,
             fatal: false,
             connected_once: false,
             registered_once: false,
@@ -268,6 +283,26 @@ impl Renderer {
                     .then_some(log.tunnel.as_str())
                     .filter(|name| !name.is_empty());
                 print_request_log(self.style, &log, prefix);
+            }
+            ClientEvent::TcpConnection { tunnel, peer } => {
+                self.stats.connections += 1;
+                self.stats.start.get_or_insert_with(Instant::now);
+                self.print_connection_line(
+                    tag.as_deref(),
+                    Some(&tunnel),
+                    "TCP",
+                    &format!("open  from {}", peer.as_deref().unwrap_or("unknown")),
+                );
+            }
+            ClientEvent::ConnectOpen { target } => {
+                self.stats.connections += 1;
+                self.stats.start.get_or_insert_with(Instant::now);
+                self.print_connection_line(
+                    tag.as_deref(),
+                    None,
+                    "CONN",
+                    &format!("open → {target}"),
+                );
             }
             ClientEvent::Notice { message, .. } => {
                 self.spinner.stop();
@@ -359,6 +394,7 @@ impl Renderer {
         let reconnected = self.registered_once;
         self.panel.relay = Some(relay);
         self.panel.tunnels = tunnels;
+        self.panel.registered = true;
         let _ = self.maybe_print_panel();
         self.connected_once = true;
         self.registered_once = true;
@@ -386,9 +422,11 @@ impl Renderer {
     }
 
     fn is_panel_ready(&self) -> bool {
+        // Wait for the relay registration so the panel never appears before
+        // "Connecting to relay…" (especially for connect-only sessions).
         let expose_ready = !self.has_expose || self.panel.relay.is_some();
         let connects_ready = self.expected_connects.len() == self.panel.listening.len();
-        expose_ready && connects_ready
+        self.panel.registered && expose_ready && connects_ready
     }
 
     /// Returns true when the panel was printed.
@@ -474,12 +512,33 @@ impl Renderer {
         self.panel.targets.get(id).cloned()
     }
 
+    fn print_connection_line(
+        &self,
+        tag: Option<&str>,
+        tunnel: Option<&str>,
+        kind: &str,
+        detail: &str,
+    ) {
+        let prefix = self
+            .tunnel_label(tag, tunnel)
+            .map(|name| format!("[{}] ", self.style.cyan(&name)))
+            .unwrap_or_default();
+        let line = format!("{}  {kind}  {detail}", timestamp());
+        println!("  {}{}", prefix, self.style.dim(&line));
+    }
+
     fn print_summary(&self) {
+        let (count, noun) = match self.summary {
+            SummaryMode::Requests => (self.stats.requests, "request"),
+            SummaryMode::Connections => (self.stats.connections, "connection"),
+        };
+        let plural = if count == 1 { noun } else { plural(noun) };
         println!();
         println!();
         println!(
-            "  Tunnel closed. {} requests served over {}.",
-            self.stats.requests,
+            "  Tunnel closed. {} {} served over {}.",
+            count,
+            plural,
             format_elapsed(
                 self.stats
                     .start
@@ -488,6 +547,13 @@ impl Renderer {
             )
         );
         println!();
+    }
+}
+
+fn plural(noun: &str) -> &'static str {
+    match noun {
+        "connection" => "connections",
+        _ => "requests",
     }
 }
 
@@ -537,6 +603,7 @@ mod tests {
             combined: true,
             panel_title: "railgate tunnels active",
             reconnect: ReconnectPolicy::default(),
+            summary: SummaryMode::Requests,
         }
     }
 

@@ -112,6 +112,11 @@ Cloudflare or Namecheap is the common case. First-party DNS plugins:
 `Record = {type:"A"|"AAAA"|"CNAME"|"TXT", name, value, ttl?}`; `name` is the
 fully-qualified name (e.g. `*.tunnels.example.com`). Upserts only touch the
 named records; every other record in the zone is preserved.
+
+The `zone` parameter is the **zone name** (e.g. `example.com`) as returned by
+`dns/zones`, not the provider's numeric zone id. Plugins may also accept a
+provider zone id for convenience, but the host always sends the name.
+
 Provider notes: Cloudflare records are created **DNS-only** (`proxied:false`),
 which Railway custom domains and TCP proxies require. Namecheap's `setHosts`
 replaces the entire host list, so the plugin must read (`getHosts`), merge,
