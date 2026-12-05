@@ -1,0 +1,41 @@
+//! Dashboard page and the JSON document behind `GET /_railgate/api/tunnels`.
+//! Field names match `relay/src/dashboard.ts` (`DashboardData`) exactly.
+
+use serde::Serialize;
+
+/// Copied verbatim from `relay/src/dashboard.ts`.
+pub(crate) const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DashboardData {
+    pub base_domain: String,
+    pub protocol: String,
+    pub open_mode: bool,
+    pub durable_history: bool,
+    pub active: Vec<ActiveTunnelView>,
+    pub history: Vec<HistoricTunnelView>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActiveTunnelView {
+    pub subdomain: String,
+    pub url: String,
+    pub client_ip: Option<String>,
+    pub opened_at: i64,
+    pub request_count: u64,
+    pub ws_connections: u64,
+    pub pending_requests: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistoricTunnelView {
+    pub subdomain: String,
+    pub client_ip: Option<String>,
+    pub opened_at: i64,
+    pub closed_at: Option<i64>,
+    pub request_count: u64,
+    pub close_reason: Option<String>,
+}

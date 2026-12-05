@@ -1,0 +1,166 @@
+//! Relay configuration, resolved from the environment exactly like the Node
+//! relay (`relay/src/index.ts`) plus the v2 additions from `docs/v2/DESIGN.md`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// How the relay is configured. Tests construct this directly; deployments
+/// normally use [`RelayConfig::from_env`].
+#[derive(Clone, Debug)]
+pub struct RelayConfig {
+    /// `PORT` (used by binaries that bind from config; `serve` takes a
+    /// pre-bound listener).
+    pub port: u16,
+    /// Shared auth token. `None` runs in open mode.
+    pub token: Option<String>,
+    /// Public host tunnels are served under, e.g. `tunnels.example.com` or
+    /// `localhost:3000`.
+    pub base_domain: String,
+    /// Scheme of public tunnel URLs: `"http"` or `"https"`.
+    pub protocol: String,
+    /// Reject inbound request bodies larger than this. Default 100 MiB.
+    pub max_body_bytes: u64,
+    /// Time-to-first-byte budget for the local service. Default 30s.
+    pub request_timeout: Duration,
+    /// Resolved SQLite path. `None` means in-memory history.
+    pub db_path: Option<PathBuf>,
+    /// Trust `X-Forwarded-For` for the visitor address.
+    pub trusted_proxy: bool,
+    /// True when `<name>.<base_domain>` is covered by the TLS certificate.
+    pub wildcard_tls: bool,
+    /// Reserved for the TCP-tunnel assignment.
+    pub tcp_ports: Option<String>,
+    /// Public host for TCP addresses (reserved).
+    pub tcp_host: Option<String>,
+    /// Comma-separated `host:port` globs for `connect` (reserved).
+    pub connect_allow: Vec<String>,
+    /// Reported in `RelayInfo.version`.
+    pub version: String,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            port: 3000,
+            token: None,
+            base_domain: "localhost:3000".to_string(),
+            protocol: "http".to_string(),
+            max_body_bytes: 100 * 1024 * 1024,
+            request_timeout: Duration::from_secs(30),
+            db_path: None,
+            trusted_proxy: false,
+            wildcard_tls: true,
+            tcp_ports: None,
+            tcp_host: None,
+            connect_allow: Vec::new(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+}
+
+impl RelayConfig {
+    /// Resolve configuration from the process environment. Mirrors
+    /// `relay/src/index.ts` for the v0.6 variables and adds the v2 ones.
+    pub fn from_env() -> Self {
+        let port = env_string("PORT")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3000);
+
+        let railway_domain = env_string("RAILWAY_PUBLIC_DOMAIN");
+        let base_env = env_string("BASE_DOMAIN");
+        let base_domain = base_env
+            .clone()
+            .or_else(|| railway_domain.clone())
+            .unwrap_or_else(|| format!("localhost:{port}"));
+
+        // Explicit PROTOCOL wins; otherwise a public base domain implies TLS.
+        let protocol = match env_string("PROTOCOL").as_deref() {
+            Some("http") => "http",
+            Some("https") => "https",
+            _ if railway_domain.is_some() || base_env.is_some() => "https",
+            _ => "http",
+        }
+        .to_string();
+
+        let max_body_bytes = env_string("RAILGATE_MAX_BODY_BYTES")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100 * 1024 * 1024);
+        let request_timeout = Duration::from_millis(
+            env_string("RAILGATE_REQUEST_TIMEOUT_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30_000),
+        );
+
+        let db_path = if let Some(path) = env_string("RAILGATE_DB_PATH") {
+            Some(PathBuf::from(path))
+        } else {
+            env_string("RAILGATE_DATA_DIR").map(|dir| PathBuf::from(dir).join("railgate.sqlite"))
+        };
+
+        let railway_env = std::env::vars().any(|(k, _)| k.starts_with("RAILWAY_"));
+        let trusted_proxy = env_bool("RAILGATE_TRUSTED_PROXY").unwrap_or(railway_env);
+
+        let host = base_domain.split(':').next().unwrap_or(&base_domain);
+        let wildcard_tls =
+            env_bool("RAILGATE_WILDCARD_TLS").unwrap_or_else(|| !host.ends_with(".up.railway.app"));
+
+        let connect_allow = env_string("RAILGATE_CONNECT_ALLOW")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            port,
+            token: env_string("RAILGATE_TOKEN").filter(|t| !t.is_empty()),
+            base_domain,
+            protocol,
+            max_body_bytes,
+            request_timeout,
+            db_path,
+            trusted_proxy,
+            wildcard_tls,
+            tcp_ports: env_string("RAILGATE_TCP_PORTS"),
+            tcp_host: env_string("RAILGATE_TCP_HOST"),
+            connect_allow,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    pub fn open_mode(&self) -> bool {
+        self.token.is_none()
+    }
+}
+
+fn env_string(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn env_bool(key: &str) -> Option<bool> {
+    let raw = env_string(key)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_tls_defaults_from_domain() {
+        let cfg = RelayConfig {
+            base_domain: "tunnels.example.com".into(),
+            ..Default::default()
+        };
+        // Direct construction bypasses from_env; Default is true.
+        assert!(cfg.wildcard_tls);
+        assert!(cfg.open_mode());
+    }
+}

@@ -1,0 +1,529 @@
+//! v3 tunnel sessions: WebSocket → yamux → control stream + tunnel registry.
+
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use railgate_proto::{
+    read_frame, write_frame, ClientControl, ConnectReply, Mux, MuxConfig, MuxIncoming,
+    RegisteredTunnel, RelayControl, RelayInfo, Side, StreamOpen, TunnelKind, TunnelSpec,
+    WsByteStream, DASHBOARD_SUBDOMAIN, PROTOCOL_VERSION,
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::mpsc;
+use tokio::time::{interval_at, timeout, Instant as TokioInstant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use crate::pool::Pool;
+use crate::state::{RouteKind, Session, SharedState, Tunnel};
+use crate::store::now_ms;
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wraps the WebSocket byte stream so cancelling `close` makes yamux observe
+/// EOF and tear the session (and the socket) down. `WsByteStream` has no close
+/// method, and the relay must be able to drop dead sessions.
+struct ManagedIo<S> {
+    inner: WsByteStream<S>,
+    close: CancellationToken,
+}
+
+impl<S> Unpin for ManagedIo<S> {}
+
+impl<S> AsyncRead for ManagedIo<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.close.is_cancelled() {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S> AsyncWrite for ManagedIo<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.close.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "session closed",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.close.is_cancelled() {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub(crate) async fn run_session<S>(
+    state: SharedState,
+    ws: WsByteStream<S>,
+    peer: Option<SocketAddr>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let peer_ip = peer.map(|p| p.ip().to_string());
+    let close = CancellationToken::new();
+    let io = ManagedIo {
+        inner: ws,
+        close: close.clone(),
+    };
+    let (mux, mut incoming) = Mux::spawn(io, Side::Relay, MuxConfig::default());
+
+    // The client's first yamux stream is the control channel.
+    let mut control_stream = match timeout(REGISTER_TIMEOUT, incoming.accept()).await {
+        Ok(Some(stream)) => stream,
+        _ => {
+            close.cancel();
+            return;
+        }
+    };
+    match read_frame::<_, StreamOpen>(&mut control_stream).await {
+        Ok(Some(StreamOpen::Control)) => {}
+        _ => {
+            close.cancel();
+            return;
+        }
+    }
+
+    let (read_half, write_half) = tokio::io::split(control_stream);
+    let (control_tx, control_rx) = mpsc::channel::<RelayControl>(256);
+    let _writer = tokio::spawn(control_writer(write_half, control_rx));
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ClientControl>();
+    let reader = tokio::spawn(control_reader(read_half, event_tx));
+    // Client-opened streams (`Connect` later) must still be accepted so yamux
+    // can make progress.
+    let connect_task = tokio::spawn(drain_incoming(incoming));
+
+    let session = Arc::new(Session {
+        id: state.next_session_id(),
+        mux: mux.clone(),
+        control_tx: control_tx.clone(),
+        tunnels: std::sync::Mutex::new(Vec::new()),
+        peer: peer_ip.clone(),
+        alive: AtomicBool::new(true),
+        cancel: CancellationToken::new(),
+    });
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session.id, Arc::downgrade(&session));
+
+    let mut reason = "disconnected";
+
+    // The first control frame must be Register.
+    let first = timeout(REGISTER_TIMEOUT, event_rx.recv()).await;
+    let registered = match first {
+        Ok(Some(ClientControl::Register {
+            protocol_version,
+            client_version,
+            tunnels,
+        })) => {
+            if !handle_register(
+                &state,
+                &session,
+                &control_tx,
+                protocol_version,
+                &client_version,
+                tunnels,
+            )
+            .await
+            {
+                cleanup(&state, &session, &close, &reader, &connect_task, reason).await;
+                return;
+            }
+            true
+        }
+        Ok(Some(_)) => {
+            let _ = control_tx
+                .send(RelayControl::Error {
+                    message: "Expected register as the first control frame".to_string(),
+                    code: Some("protocol".to_string()),
+                    tunnel_id: None,
+                })
+                .await;
+            cleanup(&state, &session, &close, &reader, &connect_task, reason).await;
+            return;
+        }
+        _ => {
+            cleanup(&state, &session, &close, &reader, &connect_task, reason).await;
+            return;
+        }
+    };
+    let _ = registered;
+
+    let mut last_pong = Instant::now();
+    let mut heartbeat = interval_at(TokioInstant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = session.cancel.cancelled() => {
+                if state.shutting_down.load(Ordering::SeqCst) {
+                    reason = "relay shutting down";
+                }
+                break;
+            }
+            _ = state.shutdown.cancelled() => {
+                reason = "relay shutting down";
+                break;
+            }
+            _ = mux.closed() => break,
+            event = event_rx.recv() => {
+                match event {
+                    Some(ClientControl::Register { protocol_version, client_version, tunnels }) => {
+                        if !handle_register(
+                            &state,
+                            &session,
+                            &control_tx,
+                            protocol_version,
+                            &client_version,
+                            tunnels,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Some(ClientControl::Ping { nonce }) => {
+                        let _ = control_tx.try_send(RelayControl::Pong { nonce });
+                    }
+                    Some(ClientControl::Pong { .. }) => {
+                        last_pong = Instant::now();
+                    }
+                    None => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                if last_pong.elapsed() > HEARTBEAT_TIMEOUT {
+                    reason = "heartbeat timeout";
+                    break;
+                }
+                let _ = control_tx.try_send(RelayControl::Ping { nonce: rand::random() });
+            }
+        }
+    }
+
+    cleanup(&state, &session, &close, &reader, &connect_task, reason).await;
+}
+
+/// Returns `false` when the session should be closed (protocol mismatch).
+async fn handle_register(
+    state: &SharedState,
+    session: &Arc<Session>,
+    control_tx: &mpsc::Sender<RelayControl>,
+    protocol_version: u32,
+    client_version: &str,
+    specs: Vec<TunnelSpec>,
+) -> bool {
+    if protocol_version != PROTOCOL_VERSION {
+        let _ = control_tx
+            .send(RelayControl::Error {
+                message: format!(
+                    "Protocol version mismatch (relay: {PROTOCOL_VERSION}, client: {protocol_version}). Run: npm install -g railgate@latest"
+                ),
+                code: Some("protocol-version".to_string()),
+                tunnel_id: None,
+            })
+            .await;
+        return false;
+    }
+
+    tracing::info!(
+        session = session.id,
+        client_version = %client_version,
+        peer = ?session.peer,
+        tunnels = specs.len(),
+        "v3 session registered"
+    );
+
+    let outcome = register_tunnels(state, session, specs).await;
+
+    if !outcome.registered.is_empty() {
+        let relay = RelayInfo {
+            version: state.cfg.version.clone(),
+            base_domain: state.cfg.base_domain.clone(),
+            protocol: state.cfg.protocol.clone(),
+            wildcard_tls: state.cfg.wildcard_tls,
+        };
+        if control_tx
+            .send(RelayControl::Registered {
+                relay,
+                tunnels: outcome.registered,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    for error in outcome.errors {
+        let _ = control_tx
+            .send(RelayControl::Error {
+                message: error.message,
+                code: Some(error.code),
+                tunnel_id: error.tunnel_id,
+            })
+            .await;
+    }
+    true
+}
+
+struct RegisterOutcome {
+    registered: Vec<RegisteredTunnel>,
+    errors: Vec<RegisterError>,
+}
+
+struct RegisterError {
+    tunnel_id: Option<String>,
+    message: String,
+    code: String,
+}
+
+async fn register_tunnels(
+    state: &SharedState,
+    session: &Arc<Session>,
+    specs: Vec<TunnelSpec>,
+) -> RegisterOutcome {
+    let mut outcome = RegisterOutcome {
+        registered: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    // Serializes name allocation and insertion across sessions.
+    let _guard = state.register_lock.lock().await;
+
+    for spec in specs {
+        let tunnel_id = spec.id.clone();
+        let mut requested = spec
+            .name
+            .as_deref()
+            .map(sanitize_name)
+            .filter(|name| !name.is_empty());
+
+        if requested.as_deref() == Some(DASHBOARD_SUBDOMAIN) {
+            outcome.errors.push(RegisterError {
+                tunnel_id: Some(tunnel_id.clone()),
+                message: format!(
+                    "Subdomain \"{DASHBOARD_SUBDOMAIN}\" is reserved for the relay dashboard"
+                ),
+                code: "reserved".to_string(),
+            });
+            continue;
+        }
+
+        let route = match spec.kind {
+            TunnelKind::Http { host_header } => RouteKind::Http { host_header },
+            TunnelKind::Tcp { .. } => {
+                outcome.errors.push(RegisterError {
+                    tunnel_id: Some(tunnel_id.clone()),
+                    message: "TCP tunnels are not supported yet".to_string(),
+                    code: "unsupported".to_string(),
+                });
+                continue;
+            }
+        };
+
+        let kind_str = route.kind_str().to_string();
+        let mut conflict = false;
+        if let Some(name) = &requested {
+            if let Some(existing) = state.tunnel(name) {
+                if !existing.is_live() {
+                    state.retire_tunnel(&existing, "disconnected");
+                } else if spec.force {
+                    if let Some(session) = existing.session.upgrade() {
+                        session.notify(RelayControl::Notice {
+                            message: format!(
+                                "Subdomain \"{}\" was reclaimed by a new tunnel",
+                                existing.name
+                            ),
+                            code: Some("reclaimed".to_string()),
+                        });
+                    }
+                    state.retire_tunnel(&existing, "subdomain reclaimed");
+                } else {
+                    outcome.errors.push(RegisterError {
+                        tunnel_id: Some(tunnel_id.clone()),
+                        message: format!("Subdomain \"{}\" is already in use", existing.name),
+                        code: "conflict".to_string(),
+                    });
+                    conflict = true;
+                }
+            }
+        }
+        if conflict {
+            continue;
+        }
+
+        let name = match requested.take() {
+            Some(name) => name,
+            None => loop {
+                let candidate = format!("{:08x}", rand::random::<u32>());
+                if state.tunnel(&candidate).is_none() {
+                    break candidate;
+                }
+            },
+        };
+
+        let created_at = now_ms();
+        let record_id = state
+            .store
+            .open_tunnel(&name, session.peer.clone(), created_at)
+            .await;
+
+        let tunnel = Arc::new(Tunnel {
+            id: tunnel_id.clone(),
+            name: name.clone(),
+            kind: route,
+            mux: session.mux.clone(),
+            control_tx: session.control_tx.clone(),
+            session: Arc::downgrade(session),
+            client_ip: session.peer.clone(),
+            pool: Arc::new(Pool::new()),
+            record_id,
+            created_at,
+            request_count: Default::default(),
+            pending_requests: Default::default(),
+            ws_connections: Default::default(),
+            warned_path_leak: Default::default(),
+            closed: AtomicBool::new(false),
+            cancel: CancellationToken::new(),
+        });
+
+        state
+            .tunnels
+            .write()
+            .unwrap()
+            .insert(name.clone(), tunnel.clone());
+        session.tunnels.lock().unwrap().push(tunnel);
+
+        let url = format!(
+            "{}://{}.{}",
+            state.cfg.protocol, name, state.cfg.base_domain
+        );
+        let path_url = format!(
+            "{}://{}/_t/{}",
+            state.cfg.protocol, state.cfg.base_domain, name
+        );
+        outcome.registered.push(RegisteredTunnel {
+            id: tunnel_id,
+            name,
+            kind: kind_str,
+            url: Some(url),
+            path_url: Some(path_url),
+            tcp_addr: None,
+        });
+    }
+
+    outcome
+}
+
+async fn cleanup(
+    state: &SharedState,
+    session: &Arc<Session>,
+    close: &CancellationToken,
+    reader: &tokio::task::JoinHandle<()>,
+    connect_task: &tokio::task::JoinHandle<()>,
+    reason: &str,
+) {
+    session.alive.store(false, Ordering::SeqCst);
+    let tunnels = session.tunnels.lock().unwrap().clone();
+    for tunnel in tunnels {
+        state.retire_tunnel(&tunnel, reason);
+    }
+    state.sessions.lock().unwrap().remove(&session.id);
+    session.cancel.cancel();
+    // Makes yamux observe EOF, ending the driver and closing the WebSocket.
+    close.cancel();
+    reader.abort();
+    connect_task.abort();
+    // The control writer is deliberately *not* aborted: closing the channel
+    // lets it flush any queued Error/Notice (e.g. a protocol mismatch) before
+    // exiting. Dropping all senders happens as retired tunnels release them.
+}
+
+async fn control_writer<W>(mut sink: W, mut rx: mpsc::Receiver<RelayControl>)
+where
+    W: AsyncWrite + Unpin,
+{
+    while let Some(message) = rx.recv().await {
+        if write_frame(&mut sink, &message).await.is_err() {
+            break;
+        }
+    }
+    let _ = sink.shutdown().await;
+}
+
+async fn control_reader<R>(mut source: R, tx: mpsc::UnboundedSender<ClientControl>)
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        match read_frame::<_, ClientControl>(&mut source).await {
+            Ok(Some(message)) => {
+                if tx.send(message).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+async fn drain_incoming(mut incoming: MuxIncoming) {
+    while let Some(mut stream) = incoming.accept().await {
+        tokio::spawn(async move {
+            match read_frame::<_, StreamOpen>(&mut stream).await {
+                Ok(Some(StreamOpen::Connect { target })) => {
+                    tracing::debug!(target = %target, "connect streams are not enabled yet");
+                    let _ = write_frame(
+                        &mut stream,
+                        &ConnectReply {
+                            ok: false,
+                            error: Some("connect is not enabled on this relay".to_string()),
+                        },
+                    )
+                    .await;
+                }
+                Ok(Some(_)) => {}
+                _ => {}
+            }
+        });
+    }
+}
+
+fn sanitize_name(raw: &str) -> String {
+    raw.to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .collect()
+}
