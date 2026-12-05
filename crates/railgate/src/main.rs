@@ -9,6 +9,7 @@ mod plugin_cmd;
 mod pluginui;
 mod pluginutil;
 mod project;
+mod proxy;
 mod relay_http;
 mod relay_url;
 mod reset;
@@ -98,6 +99,28 @@ enum Command {
         /// Allow a visitor IP/CIDR (repeatable)
         #[arg(long, value_name = "CIDR")]
         allow_ip: Vec<String>,
+        #[command(flatten)]
+        relay: RelayArgs,
+        #[arg(long, hide = true)]
+        reconnect_attempts: Option<u32>,
+        #[arg(long, hide = true)]
+        reconnect_delay_ms: Option<u64>,
+    },
+
+    /// Run a local SOCKS5/HTTP forward proxy through the relay
+    Proxy {
+        /// SOCKS5 listener (default 127.0.0.1:1080)
+        #[arg(long, value_name = "ADDR")]
+        socks5: Option<String>,
+        /// HTTP proxy listener, e.g. 127.0.0.1:8080
+        #[arg(long, value_name = "ADDR")]
+        http: Option<String>,
+        /// SOCKS5 username:password authentication
+        #[arg(long, value_name = "USER:PASS")]
+        proxy_auth: Option<String>,
+        /// Allow binding a non-loopback proxy address
+        #[arg(long)]
+        allow_lan: bool,
         #[command(flatten)]
         relay: RelayArgs,
         #[arg(long, hide = true)]
@@ -378,6 +401,31 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             };
             tunnel::run_session(config).await
         }
+        Command::Proxy {
+            socks5,
+            http,
+            proxy_auth,
+            allow_lan,
+            relay,
+            reconnect_attempts,
+            reconnect_delay_ms,
+        } => {
+            let resolved = resolve(&relay, relay_name.clone())?;
+            let options = proxy::ProxyOptions {
+                socks5,
+                http,
+                auth: proxy_auth,
+                allow_lan,
+            };
+            proxy::run(
+                style,
+                options,
+                resolved.url,
+                resolved.token,
+                tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
+            )
+            .await
+        }
         Command::Connect {
             target,
             listen,
@@ -417,6 +465,43 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             let parsed = project::validate(&project)?;
             let selected_relay = relay_name.clone().or_else(|| project.relay.clone());
             let resolved = resolve(&relay, selected_relay)?;
+            let proxy_options = project.proxy.as_ref().map(|proxy| proxy::ProxyOptions {
+                socks5: proxy.socks5.clone(),
+                http: proxy.http.clone(),
+                auth: proxy.auth.clone(),
+                allow_lan: proxy.allow_lan,
+            });
+
+            if parsed.is_empty() {
+                if let Some(options) = proxy_options {
+                    return proxy::run(
+                        style,
+                        options,
+                        resolved.url,
+                        resolved.token,
+                        tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
+                    )
+                    .await;
+                }
+                bail!("project file has no runnable tunnels");
+            }
+
+            let proxy_runtime = match proxy_options {
+                Some(options) => {
+                    let config = options.resolve(style)?;
+                    Some(
+                        proxy::spawn(
+                            config,
+                            resolved.url.clone(),
+                            resolved.token.clone(),
+                            tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
+                            style,
+                        )
+                        .await?,
+                    )
+                }
+                None => None,
+            };
 
             let mut tunnels = Vec::new();
             let mut connects = Vec::new();
@@ -514,6 +599,9 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             let code = tunnel::run_session(config).await;
             if let Some(handle) = inspector_handle {
                 handle.shutdown().await;
+            }
+            if let Some(proxy) = proxy_runtime {
+                proxy.shutdown().await;
             }
             code
         }
