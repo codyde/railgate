@@ -29,14 +29,24 @@ path. It spawns each candidate and runs `initialize` with a five-second timeout;
 a broken plugin is listed with an error instead of aborting the list.
 `railgate plugin path` only prints the search path and does not probe plugins.
 
-`railgate plugin install` is **not implemented** in this alpha. It prints the
-search paths and exits successfully. Install plugins manually for now:
+`railgate plugin install` copies a built plugin into the user plugin directory:
 
 ```sh
-mkdir -p ~/.config/railgate/plugins
-install -m 0755 target/release/railgate-cloudflare ~/.config/railgate/plugins/
-install -m 0755 target/release/railgate-namecheap  ~/.config/railgate/plugins/
+railgate plugin install target/release/railgate-cloudflare
+railgate plugin install https://example.com/downloads/railgate-namecheap \
+  --sha256 <64-hex-digest>
 ```
+
+The source may be a local executable or an `http(s)` URL. Its file name must
+match `railgate-[a-z0-9-]+`; the CLI refuses anything else. Local files are
+copied, downloads are fetched (optionally verified with `--sha256`), the file
+is written with mode `0755`, and the CLI runs an `initialize` handshake with a
+five-second timeout. A plugin that fails the handshake is removed and the
+command exits non-zero. `railgate plugin list` then shows its name, version and
+capabilities.
+
+You can still install manually by copying an executable into
+`~/.config/railgate/plugins/` with mode `0755`.
 
 The npm wrapper, when it is published, bundles `railgate-railway` and sets
 `RAILGATE_PLUGIN_DIR` to the package's `plugins/` directory if you have not set
@@ -75,12 +85,21 @@ Host → plugin methods:
 Plugin → host requests: `ui/prompt`, `ui/confirm`, `ui/select`,
 `ui/open_url`. Notifications: `ui/log`, `ui/progress`, `ui/progress_done`.
 
-For a plugin that declares the `auth` capability, before a command that needs
-it the host calls `auth/whoami`. If the plugin answers `-32001`
-(`NOT_AUTHENTICATED`), the host calls `auth/login` and then retries
-`auth/whoami`. This is why the first `setup`, `domain add`, or provider-backed
-`connect` can prompt for credentials even though there is no separate “login”
-command in the CLI.
+For a plugin that declares the `auth` capability, manage credentials directly:
+
+```sh
+railgate auth login <plugin>    # prompt and store provider credentials
+railgate auth logout <plugin>   # delete stored credentials
+railgate auth whoami <plugin>   # print the authenticated account, if any
+```
+
+The host spawns the plugin, initializes it, requires the `auth` capability and
+calls `auth/login`, `auth/logout` or `auth/whoami` (printing the account when
+the plugin returns one). Commands that need credentials also authenticate
+lazily: before `setup`, `domain add`, or provider-backed `connect` the host
+calls `auth/whoami`; if the plugin answers `-32001` (`NOT_AUTHENTICATED`) the
+host calls `auth/login` and retries `auth/whoami`. Use the explicit `auth`
+commands when you want to log in or out without running a deployment.
 
 Error codes:
 

@@ -10,30 +10,58 @@ use crate::relay_http::RelayHttp;
 use crate::ui::{print_table, Style};
 
 /// Returns true when every relay checked out healthy.
-pub async fn run(style: Style, relay_name: Option<String>) -> Result<bool> {
+///
+/// `flags.relay` (`-r`) checks that URL instead of the saved relays; `-t`
+/// overrides its token. Without `-r`, `--relay-name` selects a saved relay.
+pub async fn run(
+    style: Style,
+    relay_name: Option<String>,
+    flags: &config::ResolveFlags,
+) -> Result<bool> {
     let config = config::load()?;
-    if config.relays.is_empty() {
-        bail!(
-            "no relays are configured. Run `railgate setup` first (config: {}).",
-            config::config_path()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| "<unknown>".to_owned())
-        );
-    }
 
-    let selected: Vec<(String, config::RelayConfig)> = match relay_name {
-        Some(name) => match config.relays.get(&name) {
-            Some(relay) => vec![(name, relay.clone())],
-            None => bail!(
-                "no relay named {name:?}; configured relays: {}",
-                config.relays.keys().cloned().collect::<Vec<_>>().join(", ")
-            ),
-        },
-        None => config
-            .relays
-            .iter()
-            .map(|(name, relay)| (name.clone(), relay.clone()))
-            .collect(),
+    let has_url_override = flags
+        .relay
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|url| !url.is_empty());
+
+    let selected: Vec<(String, config::RelayConfig)> = if has_url_override {
+        let resolved = config::resolve(flags)?;
+        let relay = config::RelayConfig {
+            url: resolved.url,
+            token: resolved.token,
+            base_domain: resolved.base_domain,
+            protocol: resolved.protocol,
+            protocol_version: resolved.protocol_version,
+            provider: resolved.provider,
+            provider_ref: resolved.provider_ref,
+            extra: Default::default(),
+        };
+        vec![(resolved.name, relay)]
+    } else {
+        if config.relays.is_empty() {
+            bail!(
+                "no relays are configured. Run `railgate setup` first (config: {}).",
+                config::config_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "<unknown>".to_owned())
+            );
+        }
+        match relay_name {
+            Some(name) => match config.relays.get(&name) {
+                Some(relay) => vec![(name, relay.clone())],
+                None => bail!(
+                    "no relay named {name:?}; configured relays: {}",
+                    config.relays.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            },
+            None => config
+                .relays
+                .iter()
+                .map(|(name, relay)| (name.clone(), relay.clone()))
+                .collect(),
+        }
     };
 
     let mut healthy = 0usize;

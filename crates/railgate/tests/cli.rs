@@ -3,7 +3,11 @@
 //! migration (via a temporary XDG_CONFIG_HOME).
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -181,4 +185,175 @@ fn http_without_relay_config_fails_with_setup_hint() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("railgate setup"));
+}
+
+/// Minimal JSON-RPC plugin used by the auth/install tests.
+const FAKE_PLUGIN: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"name":"__NAME__","version":"1.2.3","display_name":"Fake Plugin","capabilities":["auth"],"uri_schemes":[]}}\n' "$id"
+      ;;
+    *auth/login*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"account":"tester"}}\n' "$id"
+      ;;
+    *auth/logout*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *auth/whoami*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"account":"tester"}}\n' "$id"
+      ;;
+    *shutdown*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+
+#[cfg(unix)]
+fn write_plugin(path: &Path, name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, FAKE_PLUGIN.replace("__NAME__", name)).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_commands_drive_the_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = dir.path().join("plugins");
+    write_plugin(&plugins.join("railgate-fakeauth"), "fakeauth");
+
+    railgate()
+        .env("RAILGATE_PLUGIN_DIR", &plugins)
+        .args(["auth", "whoami", "fakeauth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("authenticated as tester"));
+
+    railgate()
+        .env("RAILGATE_PLUGIN_DIR", &plugins)
+        .args(["auth", "logout", "fakeauth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("logged out"));
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_install_copies_verifies_and_can_be_used() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("src").join("railgate-installtest");
+    write_plugin(&source, "installtest");
+
+    railgate()
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("RAILGATE_PLUGIN_DIR")
+        .arg("plugin")
+        .arg("install")
+        .arg(&source)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("installed installtest"))
+        .stdout(predicate::str::contains("auth"));
+
+    let installed = dir.path().join("railgate/plugins/railgate-installtest");
+    assert!(installed.is_file(), "plugin was not installed");
+    let mode = fs::metadata(&installed).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+
+    railgate()
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("RAILGATE_PLUGIN_DIR")
+        .args(["auth", "whoami", "installtest"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("authenticated as tester"));
+}
+
+#[test]
+fn plugin_install_refuses_bad_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("not-a-plugin");
+    fs::write(&source, b"#!/bin/sh\n").unwrap();
+
+    railgate()
+        .env("XDG_CONFIG_HOME", dir.path())
+        .arg("plugin")
+        .arg("install")
+        .arg(&source)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("railgate-<name>"));
+}
+
+/// One-request-per-connection fake relay returning a fixed whoami/tunnels.
+fn start_fake_relay() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut served = 0;
+        while served < 2 && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    assert!(
+                        request.contains("authorization: bearer tok"),
+                        "missing -t token: {request}"
+                    );
+                    let body = if request.contains("/_railgate/whoami") {
+                        r#"{"ok":true,"baseDomain":"127.0.0.1","protocol":"http","protocolVersions":[3],"version":"9.9.9","openMode":false}"#
+                    } else {
+                        r#"{"active":[{"subdomain":"web","url":"http://web.example","requestCount":3}]}"#
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    served += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("fake relay accept failed: {err}"),
+            }
+        }
+        assert_eq!(served, 2, "fake relay did not receive both requests");
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn status_relay_flag_checks_that_relay_with_the_token() {
+    let config = write_config(
+        r#"{"version":2,"default_relay":"default","relays":{"default":{"url":"ws://127.0.0.1:1","token":"bad"}}}"#,
+    );
+    let (url, server) = start_fake_relay();
+
+    railgate()
+        .env("XDG_CONFIG_HOME", config.path())
+        .args(["status", "-r", &url, "-t", "tok"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("version 9.9.9"))
+        .stdout(predicate::str::contains("web"))
+        .stdout(predicate::str::contains("unreachable").not());
+
+    server.join().unwrap();
 }

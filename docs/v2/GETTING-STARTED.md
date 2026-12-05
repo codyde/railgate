@@ -72,10 +72,11 @@ Choose a provider or a named config entry explicitly:
 ```sh
 railgate setup --provider railway
 railgate setup --provider railway --name work
+railgate setup --provider railway --relay-name work   # alias for --name
 ```
 
-`--name` is useful when you keep several relays; select one later with the
-global `--relay-name <name>` flag.
+`--name` (or the global `--relay-name`) is useful when you keep several
+relays; select one later with the same global `--relay-name <name>` flag.
 
 ### Connect to an existing relay manually
 
@@ -85,10 +86,15 @@ railgate setup --manual
 
 You are prompted for the relay URL (for example `https://relay.example.com`
 or `http://localhost:3000`) and the token. Leave the token empty only if the
-relay runs in open mode. The CLI verifies `/_railgate/whoami` before saving. If
-the relay speaks only the legacy v2 wire protocol, setup warns you; the v2
-client itself speaks protocol 3, so tunnel commands will not work against a
-v0.6 relay. Upgrade the relay, or keep using the v0.6 CLI against it.
+relay runs in open mode. The CLI verifies `/_railgate/whoami` before saving.
+A protocol-2 (v0.6 Node) relay is an error, not a warning: the v2 client only
+speaks protocol 3, so tunnel commands cannot work against it. Setup prints:
+
+> This relay runs railgate v0.6 (protocol 2). The v2 CLI needs a v2 relay —
+> upgrade the relay (see docs/v2/MIGRATING.md) or keep using `npx railgate@0.6`.
+
+It only saves the config if you explicitly confirm “Save this legacy relay
+anyway?”; the default is to leave the config untouched.
 
 A manual relay has no hosting provider attached, so `railgate domain` and
 `railgate connect railway://...` are unavailable. Bind custom domains in your
@@ -249,8 +255,10 @@ railgate status --relay-name work
 `status` checks every configured relay (or the named one) through
 `/_railgate/whoami`, prints the relay version, protocol, auth mode and active
 tunnels, and exits non-zero if any checked relay is unreachable. Use
-`--relay-name` to select a relay; the per-command URL/token flags are not used
-by `status`.
+`--relay-name` to select a saved relay, or `-r <url>` to check an ad-hoc relay
+instead of the configured ones; `-t <token>` overrides its token. `-t` without
+`-r` is ignored because `status` only reads tokens from the config for saved
+relays.
 
 ## Bind a custom wildcard domain
 
@@ -283,7 +291,10 @@ railgate domain remove
 ```
 
 The DNS plugins authenticate lazily the first time they are used: they prompt
-for credentials and store them with mode `0600`. Cloudflare tokens need
+for credentials and store them with mode `0600`. You can also run
+`railgate auth login cloudflare` or `railgate auth login namecheap` explicitly;
+`railgate auth whoami <plugin>` shows the stored account and
+`railgate auth logout <plugin>` removes it. Cloudflare tokens need
 `Zone:Read` + `DNS:Edit`; Namecheap needs API access enabled and your public
 IPv4 whitelisted. Details and safety notes are in [PLUGINS.md](PLUGINS.md).
 
