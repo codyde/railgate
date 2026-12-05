@@ -52,8 +52,9 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let tokens = TokenSet::load(&cfg)?;
+    let peers = crate::peers::PeerRegistry::from_config(&cfg).await?;
     let store = StoreHandle::open(cfg.db_path.as_deref());
-    let state = Arc::new(RelayState::new(cfg, store, tokens));
+    let state = Arc::new(RelayState::new(cfg, store, tokens, peers));
 
     tracing::info!(
         base_domain = %state.cfg.base_domain,
@@ -191,6 +192,13 @@ async fn route(
     };
     let (parts, body) = req.into_parts();
 
+    // Peer-to-peer endpoints authenticate with RAILGATE_PEER_SECRET. They are
+    // matched before tunnel routing so a peer URL that happens to look like a
+    // tunnel subdomain still reaches them.
+    if path.starts_with("/_railgate/internal/") {
+        return crate::peers::handle_internal(&state, &parts.method, &path, &parts.headers).await;
+    }
+
     // 1. Relay identity.
     if path == WHOAMI_PATH {
         if authenticate(&state, &parts.headers).is_none() {
@@ -239,6 +247,20 @@ async fn route(
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
+    let wants_cluster = parts
+        .uri
+        .query()
+        .map(|query| {
+            query
+                .split('&')
+                .any(|part| part == "cluster=1" || part == "cluster=true" || part == "cluster")
+        })
+        .unwrap_or(false);
+    let original_uri = parts
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
 
     let mut target: Option<(String, String, Option<String>)> = None;
     if let Some(name) = extract_subdomain(&host, &state.cfg.base_domain) {
@@ -255,38 +277,62 @@ async fn route(
         // The reserved dashboard subdomain always serves the dashboard.
         if name == DASHBOARD_SUBDOMAIN {
             if path == TUNNELS_API_PATH {
-                return tunnels_api(&state).await;
+                return tunnels_api(&state, wants_cluster).await;
             }
             return dashboard_page();
         }
 
-        let Some(tunnel) = state.tunnel(&name) else {
+        let local = state.tunnel(&name).filter(|tunnel| tunnel.is_live());
+        if let Some(tunnel) = local {
+            if state.shutting_down.load(Ordering::SeqCst) {
+                return text_response(StatusCode::SERVICE_UNAVAILABLE, "Relay shutting down\n");
+            }
+            let forwarded = ForwardRequest {
+                method: parts.method,
+                path: forward_path,
+                headers: parts.headers,
+                body,
+                on_upgrade,
+                peer: Some(peer),
+                path_prefix,
+            };
+            if tunnel.v2.is_some() {
+                return crate::v2::forward(state, tunnel, forwarded).await;
+            }
+            return forward::forward(state, tunnel, forwarded).await;
+        }
+
+        // No local tunnel: consult peers, then proxy to the owner.
+        if let Some(stale) = state.tunnel(&name) {
+            state.retire_tunnel(&stale, "disconnected");
+        }
+        if state.shutting_down.load(Ordering::SeqCst) {
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "Relay shutting down\n");
+        }
+        if parts.headers.contains_key(crate::peers::HOP_HEADER) {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "Tunnel not found on this replica\n",
+            );
+        }
+        let owner = match &state.peers {
+            Some(peers) => peers.owner(&name, true).await,
+            None => None,
+        };
+        let Some(owner) = owner else {
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 &format!("No tunnel found for subdomain: {name}\n"),
             );
         };
-        if !tunnel.is_live() {
-            state.retire_tunnel(&tunnel, "disconnected");
-            return text_response(StatusCode::BAD_GATEWAY, "Tunnel client disconnected\n");
-        }
-        if state.shutting_down.load(Ordering::SeqCst) {
-            return text_response(StatusCode::SERVICE_UNAVAILABLE, "Relay shutting down\n");
-        }
-
-        let forwarded = ForwardRequest {
+        let forwarded = crate::peers::PeerForward {
             method: parts.method,
-            path: forward_path,
+            uri: original_uri,
             headers: parts.headers,
             body,
             on_upgrade,
-            peer: Some(peer),
-            path_prefix,
         };
-        if tunnel.v2.is_some() {
-            return crate::v2::forward(state, tunnel, forwarded).await;
-        }
-        return forward::forward(state, tunnel, forwarded).await;
+        return crate::peers::proxy(state, &owner, forwarded).await;
     }
 
     // 4. Base host.
@@ -294,7 +340,7 @@ async fn route(
         return dashboard_page();
     }
     if path == TUNNELS_API_PATH {
-        return tunnels_api(&state).await;
+        return tunnels_api(&state, wants_cluster).await;
     }
     notify_prefix_escape(&state, &parts.headers, &format!("{path}{query}"));
     text_response(StatusCode::OK, "railgate relay server\n")
@@ -357,7 +403,16 @@ fn dashboard_page() -> Response<RespBody> {
         .expect("dashboard response")
 }
 
-async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
+async fn tunnels_api(state: &SharedState, cluster: bool) -> Response<RespBody> {
+    let data = if cluster {
+        crate::peers::cluster_data(state).await
+    } else {
+        dashboard_data(state, None).await
+    };
+    dashboard_json(data)
+}
+
+pub(crate) async fn dashboard_data(state: &SharedState, replica: Option<String>) -> DashboardData {
     let history = state.store.recent_closed(100).await;
 
     let mut active: Vec<ActiveTunnelView> = {
@@ -372,6 +427,7 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
                 ),
                 tcp_addr: tunnel.tcp_addr.clone(),
                 token: tunnel.token_name.clone(),
+                replica: replica.clone(),
                 client_ip: tunnel.client_ip.clone(),
                 opened_at: tunnel.created_at,
                 request_count: tunnel.request_count.load(Ordering::Relaxed),
@@ -382,7 +438,7 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
     };
     active.sort_by(|a, b| a.subdomain.cmp(&b.subdomain));
 
-    let data = DashboardData {
+    DashboardData {
         base_domain: state.cfg.base_domain.clone(),
         protocol: state.cfg.protocol.clone(),
         open_mode: state.is_open(),
@@ -399,8 +455,10 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
                 close_reason: record.close_reason,
             })
             .collect(),
-    };
+    }
+}
 
+pub(crate) fn dashboard_json(data: DashboardData) -> Response<RespBody> {
     let bytes = serde_json::to_vec(&data).unwrap_or_default();
     Response::builder()
         .status(StatusCode::OK)

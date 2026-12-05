@@ -419,22 +419,46 @@ async fn register_tunnels(
             continue;
         }
 
+        let peer_checked = matches!(route, RouteKind::Http { .. });
+        if peer_checked {
+            if let Some(name) = &requested {
+                match crate::peers::check_name(state, name, spec.force).await {
+                    crate::peers::PeerNameCheck::Clear => {}
+                    crate::peers::PeerNameCheck::Evicted => {}
+                    crate::peers::PeerNameCheck::Conflict(message)
+                    | crate::peers::PeerNameCheck::EvictionFailed(message) => {
+                        outcome.errors.push(RegisterError {
+                            tunnel_id: Some(tunnel_id.clone()),
+                            message,
+                            code: "conflict".to_string(),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
         let name = match requested.take() {
             Some(name) => name,
             None => {
                 let mut chosen = None;
                 for _ in 0..200 {
-                    match session.principal.auto_name() {
-                        Some(candidate)
-                            if candidate != DASHBOARD_SUBDOMAIN
-                                && state.tunnel(&candidate).is_none() =>
-                        {
-                            chosen = Some(candidate);
-                            break;
-                        }
-                        Some(_) => continue,
-                        None => break,
+                    let Some(candidate) = session.principal.auto_name() else {
+                        break;
+                    };
+                    if candidate == DASHBOARD_SUBDOMAIN || state.tunnel(&candidate).is_some() {
+                        continue;
                     }
+                    if peer_checked {
+                        match crate::peers::check_name(state, &candidate, false).await {
+                            crate::peers::PeerNameCheck::Clear
+                            | crate::peers::PeerNameCheck::Evicted => {}
+                            crate::peers::PeerNameCheck::Conflict(_)
+                            | crate::peers::PeerNameCheck::EvictionFailed(_) => continue,
+                        }
+                    }
+                    chosen = Some(candidate);
+                    break;
                 }
                 match chosen {
                     Some(name) => name,
@@ -505,6 +529,9 @@ async fn register_tunnels(
             .unwrap()
             .insert(name.clone(), tunnel.clone());
         session.tunnels.lock().unwrap().push(tunnel.clone());
+        if let Some(peers) = &state.peers {
+            peers.invalidate(&name);
+        }
         if let Some((listener, _)) = tcp_binding {
             tcp::spawn(tunnel, listener);
         }

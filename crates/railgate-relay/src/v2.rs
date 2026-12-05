@@ -695,21 +695,35 @@ async fn register(
         }
     }
 
+    if let Some(name) = &requested {
+        match crate::peers::check_name(state, name, force).await {
+            crate::peers::PeerNameCheck::Clear => {}
+            crate::peers::PeerNameCheck::Evicted => {}
+            crate::peers::PeerNameCheck::Conflict(message)
+            | crate::peers::PeerNameCheck::EvictionFailed(message) => {
+                return Err(RegisterError::Soft(message));
+            }
+        }
+    }
+
     let name = match requested.take() {
         Some(name) => name,
         None => {
             let mut chosen = None;
             for _ in 0..200 {
-                match principal.auto_name() {
-                    Some(candidate)
-                        if candidate != DASHBOARD_SUBDOMAIN
-                            && state.tunnel(&candidate).is_none() =>
-                    {
+                let Some(candidate) = principal.auto_name() else {
+                    break;
+                };
+                if candidate == DASHBOARD_SUBDOMAIN || state.tunnel(&candidate).is_some() {
+                    continue;
+                }
+                match crate::peers::check_name(state, &candidate, false).await {
+                    crate::peers::PeerNameCheck::Clear | crate::peers::PeerNameCheck::Evicted => {
                         chosen = Some(candidate);
                         break;
                     }
-                    Some(_) => continue,
-                    None => break,
+                    crate::peers::PeerNameCheck::Conflict(_)
+                    | crate::peers::PeerNameCheck::EvictionFailed(_) => continue,
                 }
             }
             chosen.ok_or_else(|| {
@@ -785,6 +799,9 @@ async fn register(
         .write()
         .unwrap()
         .insert(name.clone(), tunnel.clone());
+    if let Some(peers) = &state.peers {
+        peers.invalidate(&name);
+    }
 
     let url = format!(
         "{}://{}.{}",

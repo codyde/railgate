@@ -19,6 +19,7 @@ mod connect;
 mod dashboard;
 mod forward;
 mod path_mode;
+mod peers;
 mod pool;
 mod server;
 mod session;

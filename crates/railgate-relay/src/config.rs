@@ -15,6 +15,15 @@ pub struct RelayConfig {
     pub token: Option<String>,
     /// Optional JSON file of scoped tokens (`RAILGATE_TOKENS_FILE`).
     pub tokens_file: Option<PathBuf>,
+    /// Static peer relay base URLs (`RAILGATE_PEERS`).
+    pub peers: Vec<String>,
+    /// Peer DNS name:port resolved every 10s (`RAILGATE_PEERS_DNS`).
+    pub peers_dns: Option<String>,
+    /// Shared secret for peer-to-peer calls (`RAILGATE_PEER_SECRET`).
+    pub peer_secret: Option<String>,
+    /// This replica's public base URL (`RAILGATE_SELF_ADDR`), used to exclude
+    /// self from a peer list.
+    pub self_addr: Option<String>,
     /// Public host tunnels are served under, e.g. `tunnels.example.com` or
     /// `localhost:3000`.
     pub base_domain: String,
@@ -46,6 +55,10 @@ impl Default for RelayConfig {
             port: 3000,
             token: None,
             tokens_file: None,
+            peers: Vec::new(),
+            peers_dns: None,
+            peer_secret: None,
+            self_addr: None,
             base_domain: "localhost:3000".to_string(),
             protocol: "http".to_string(),
             max_body_bytes: 100 * 1024 * 1024,
@@ -121,6 +134,18 @@ impl RelayConfig {
             port,
             token: env_string("RAILGATE_TOKEN").filter(|t| !t.is_empty()),
             tokens_file: env_string("RAILGATE_TOKENS_FILE").map(PathBuf::from),
+            peers: env_string("RAILGATE_PEERS")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|peer| !peer.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            peers_dns: env_string("RAILGATE_PEERS_DNS"),
+            peer_secret: env_string("RAILGATE_PEER_SECRET"),
+            self_addr: env_string("RAILGATE_SELF_ADDR"),
             base_domain,
             protocol,
             max_body_bytes,

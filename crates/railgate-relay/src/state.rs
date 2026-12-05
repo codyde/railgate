@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::access::{AccessPolicy, Principal, TokenSet};
 use crate::config::RelayConfig;
+use crate::peers::PeerRegistry;
 use crate::pool::Pool;
 use crate::store::{now_ms, StoreHandle};
 
@@ -106,6 +107,7 @@ pub(crate) struct RelayState {
     pub(crate) sessions: std::sync::Mutex<HashMap<u64, Weak<Session>>>,
     pub(crate) store: StoreHandle,
     pub(crate) tokens: TokenSet,
+    pub(crate) peers: Option<Arc<PeerRegistry>>,
     /// Serializes name allocation/insertion across sessions.
     pub(crate) register_lock: Mutex<()>,
     /// Dynamic requests currently in flight, for graceful drain.
@@ -117,13 +119,19 @@ pub(crate) struct RelayState {
 }
 
 impl RelayState {
-    pub(crate) fn new(cfg: RelayConfig, store: StoreHandle, tokens: TokenSet) -> Self {
+    pub(crate) fn new(
+        cfg: RelayConfig,
+        store: StoreHandle,
+        tokens: TokenSet,
+        peers: Option<Arc<PeerRegistry>>,
+    ) -> Self {
         Self {
             cfg,
             tunnels: RwLock::new(HashMap::new()),
             sessions: std::sync::Mutex::new(HashMap::new()),
             store,
             tokens,
+            peers,
             register_lock: Mutex::new(()),
             inflight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -153,6 +161,9 @@ impl RelayState {
 
     /// Remove a tunnel from all maps and persist its close. Idempotent.
     pub(crate) fn retire_tunnel(&self, tunnel: &Arc<Tunnel>, reason: &str) {
+        if let Some(peers) = &self.peers {
+            peers.invalidate(&tunnel.name);
+        }
         let first = !tunnel.closed.swap(true, Ordering::SeqCst);
         tunnel.cancel.cancel();
         tunnel.pool.clear();

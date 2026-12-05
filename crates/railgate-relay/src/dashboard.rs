@@ -1,12 +1,12 @@
 //! Dashboard page and the JSON document behind `GET /_railgate/api/tunnels`.
 //! Field names match `relay/src/dashboard.ts` (`DashboardData`) exactly.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Copied verbatim from `relay/src/dashboard.ts`.
 pub(crate) const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DashboardData {
     pub base_domain: String,
@@ -17,7 +17,7 @@ pub(crate) struct DashboardData {
     pub history: Vec<HistoricTunnelView>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ActiveTunnelView {
     pub subdomain: String,
@@ -27,6 +27,9 @@ pub(crate) struct ActiveTunnelView {
     pub tcp_addr: Option<String>,
     /// Token name that registered the tunnel (never the token value).
     pub token: String,
+    /// Present only in `?cluster=1` responses: which replica owns the tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica: Option<String>,
     pub client_ip: Option<String>,
     pub opened_at: i64,
     pub request_count: u64,
@@ -34,7 +37,7 @@ pub(crate) struct ActiveTunnelView {
     pub pending_requests: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HistoricTunnelView {
     pub subdomain: String,
