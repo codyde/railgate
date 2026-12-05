@@ -8,13 +8,13 @@
 
 use crate::types::{
     self, methods, AuthResult, DeployApplyParams, DeployApplyResult, DeployStatusParams,
-    DeployStatusResult, DnsRecordsDeleteParams, DnsRecordsDeleteResult, DnsRecordsListParams,
-    DnsRecordsListResult, DnsRecordsUpsertParams, DnsRecordsUpsertResult, DnsZonesResult,
-    DomainAddParams, DomainAddResult, DomainStatusResult, Empty, Id, InitializeParams,
-    InitializeResult, ProviderRefParams, RpcError, TargetsListResult, TargetsResolveParams,
-    TargetsResolveResult, TcpAllocateParams, TcpAllocateResult, TcpReleaseParams, UiConfirmParams,
-    UiConfirmResult, UiLogParams, UiOpenUrlParams, UiProgressDoneParams, UiPromptParams,
-    UiPromptResult, UiSelectParams, UiSelectResult,
+    DeployStatusResult, DeployUpgradeParams, DnsRecordsDeleteParams, DnsRecordsDeleteResult,
+    DnsRecordsListParams, DnsRecordsListResult, DnsRecordsUpsertParams, DnsRecordsUpsertResult,
+    DnsZonesResult, DomainAddParams, DomainAddResult, DomainStatusResult, Empty, Id,
+    InitializeParams, InitializeResult, ProviderRefParams, RpcError, TargetsListResult,
+    TargetsResolveParams, TargetsResolveResult, TcpAllocateParams, TcpAllocateResult,
+    TcpReleaseParams, UiConfirmParams, UiConfirmResult, UiLogParams, UiOpenUrlParams,
+    UiProgressDoneParams, UiPromptParams, UiPromptResult, UiSelectParams, UiSelectResult,
 };
 use async_trait::async_trait;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -687,7 +687,7 @@ impl PluginProcess {
         self.call(methods::DEPLOY_STATUS, params).await
     }
 
-    pub async fn deploy_upgrade(&self, params: ProviderRefParams) -> PluginResult<()> {
+    pub async fn deploy_upgrade(&self, params: DeployUpgradeParams) -> PluginResult<()> {
         self.call::<_, IgnoredAny>(methods::DEPLOY_UPGRADE, params)
             .await
             .map(|_| ())

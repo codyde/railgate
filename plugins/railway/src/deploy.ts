@@ -579,8 +579,60 @@ function mapDeploymentState(
   }
 }
 
-/** Redeploy the service's latest deployment (same commit/image as before). */
-export async function deployUpgrade(ref: ProviderRef, ui: Ui): Promise<void> {
+export interface DeployUpgradeOptions {
+  version?: string;
+  image?: string;
+}
+
+/**
+ * Upgrade the relay deployment.
+ *
+ * With no image this keeps the historical behavior: redeploy the existing
+ * deployment snapshot. With an image, Railway requires updating the service
+ * instance source and then creating a NEW deployment from it.
+ *
+ * VERIFIED against Railway's public GraphQL schema/docs and Railway community
+ * answers: `serviceInstanceUpdate(input: {source: {image}})` changes the source
+ * but does not start a deployment; `serviceInstanceDeployV2` creates the new
+ * deployment that pulls it. `serviceInstanceRedeploy` replays the old snapshot.
+ */
+export async function deployUpgrade(
+  ref: ProviderRef,
+  ui: Ui,
+  options: DeployUpgradeOptions = {}
+): Promise<void> {
+  if (options.image) {
+    const label = options.version ? ` ${options.version}` : "";
+    ui.log("info", `Setting relay image${label}: ${options.image}`);
+    await gql<{ serviceInstanceUpdate: boolean }>(
+      `mutation ($serviceId: String!, $environmentId: String!, $input: ServiceInstanceUpdateInput!) {
+        serviceInstanceUpdate(
+          serviceId: $serviceId
+          environmentId: $environmentId
+          input: $input
+        )
+      }`,
+      {
+        serviceId: ref.serviceId,
+        environmentId: ref.environmentId,
+        input: { source: { image: options.image } },
+      },
+      gqlOpts(ui, false)
+    );
+    await gql<{ serviceInstanceDeployV2: string }>(
+      `mutation ($serviceId: String!, $environmentId: String!) {
+        serviceInstanceDeployV2(
+          serviceId: $serviceId
+          environmentId: $environmentId
+        )
+      }`,
+      { serviceId: ref.serviceId, environmentId: ref.environmentId },
+      gqlOpts(ui, false)
+    );
+    ui.log("success", "Railway relay upgrade deployment started");
+    return;
+  }
+
   await gql<{ serviceInstanceRedeploy: boolean }>(
     `mutation ($serviceId: String!, $environmentId: String!) {
       serviceInstanceRedeploy(serviceId: $serviceId, environmentId: $environmentId)

@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleRequest, type PluginContext } from "./main.js";
+import { deployUpgrade } from "./deploy.js";
 import { railwayAuthPath } from "./config.js";
 import type { Ui, UiLogLevel, UiPromptParams, UiSelectOption } from "./ui.js";
 
@@ -265,4 +266,84 @@ describe("deploy/apply", () => {
     },
     15_000
   );
+});
+
+
+describe("deploy/upgrade", () => {
+  let configDir: string;
+
+  beforeEach(() => {
+    configDir = fs.mkdtempSync(path.join(os.tmpdir(), "railgate-plugin-"));
+    process.env.XDG_CONFIG_HOME = configDir;
+    fs.mkdirSync(path.join(configDir, "railgate"), { recursive: true });
+    fs.writeFileSync(
+      railwayAuthPath(),
+      JSON.stringify({
+        accessToken: "tok",
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      })
+    );
+  });
+
+  afterEach(() => {
+    delete process.env.XDG_CONFIG_HOME;
+    fs.rmSync(configDir, { recursive: true, force: true });
+    vi.unstubAllGlobals();
+  });
+
+  const ref = {
+    projectId: "proj1",
+    environmentId: "env1",
+    serviceId: "svc1",
+    serviceDomain: "relay.up.railway.app",
+  };
+
+  it("sets the source image, then creates a new deployment", async () => {
+    const calls: Array<{ query: string; variables: any }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: any, init?: any): Promise<Response> => {
+        const body = JSON.parse(init.body);
+        calls.push({ query: body.query, variables: body.variables });
+        return jsonResponse({
+          data: { serviceInstanceUpdate: true, serviceInstanceDeployV2: "dep2" },
+        });
+      })
+    );
+    const ui = new FakeUi();
+    await deployUpgrade(ref, ui, {
+      version: "9.9.9",
+      image: "ghcr.io/codyde/railgate-relay:9.9.9",
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0].query).toContain("serviceInstanceUpdate");
+    expect(calls[0].variables).toEqual({
+      serviceId: "svc1",
+      environmentId: "env1",
+      input: { source: { image: "ghcr.io/codyde/railgate-relay:9.9.9" } },
+    });
+    expect(calls[1].query).toContain("serviceInstanceDeployV2");
+    expect(calls[1].variables).toEqual({
+      serviceId: "svc1",
+      environmentId: "env1",
+    });
+    expect(ui.logs.some((entry) => entry.message.includes("9.9.9"))).toBe(true);
+  });
+
+  it("keeps redeploy behavior when no image is supplied", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: any, init?: any): Promise<Response> => {
+        const body = JSON.parse(init.body);
+        calls.push(body.query);
+        return jsonResponse({ data: { serviceInstanceRedeploy: true } });
+      })
+    );
+    const ui = new FakeUi();
+    await deployUpgrade(ref, ui);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("serviceInstanceRedeploy");
+  });
 });

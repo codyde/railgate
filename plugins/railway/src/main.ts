@@ -177,7 +177,10 @@ async function dispatch(
     case "deploy/upgrade": {
       assertStoredAuth();
       const ref = requireProviderRef(params);
-      await deployUpgrade(ref, ui);
+      await deployUpgrade(ref, ui, {
+        version: optionalString(params, "version"),
+        image: optionalString(params, "image"),
+      });
       return {};
     }
 
