@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/railgate-proto",
+  "crates/railgate-rewrite",
   "crates/railgate-relay",
   "crates/railgate-client",
   "crates/railgate-plugin",
@@ -17,6 +18,7 @@ rust-version = "1.80"
 
 [workspace.dependencies]
 railgate-proto = { path = "crates/railgate-proto" }
+railgate-rewrite = { path = "crates/railgate-rewrite" }
 railgate-relay = { path = "crates/railgate-relay" }
 railgate-client = { path = "crates/railgate-client" }
 railgate-plugin = { path = "crates/railgate-plugin" }

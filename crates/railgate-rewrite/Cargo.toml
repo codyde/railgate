@@ -1,0 +1,8 @@
+[package]
+name = "railgate-rewrite"
+description = "Streaming path-prefix rewriting for path-mode tunnels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
