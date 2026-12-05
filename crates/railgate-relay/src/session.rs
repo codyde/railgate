@@ -8,9 +8,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use railgate_proto::{
-    read_frame, write_frame, ClientControl, ConnectReply, Mux, MuxConfig, MuxIncoming,
-    RegisteredTunnel, RelayControl, RelayInfo, Side, StreamOpen, TunnelKind, TunnelSpec,
-    WsByteStream, DASHBOARD_SUBDOMAIN, PROTOCOL_VERSION,
+    read_frame, write_frame, ClientControl, Mux, MuxConfig, RegisteredTunnel, RelayControl,
+    RelayInfo, Side, StreamOpen, TunnelKind, TunnelSpec, WsByteStream, DASHBOARD_SUBDOMAIN,
+    PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::pool::Pool;
 use crate::state::{RouteKind, Session, SharedState, Tunnel};
 use crate::store::now_ms;
+use crate::{connect, tcp};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -119,7 +120,8 @@ pub(crate) async fn run_session<S>(
     let reader = tokio::spawn(control_reader(read_half, event_tx));
     // Client-opened streams (`Connect` later) must still be accepted so yamux
     // can make progress.
-    let connect_task = tokio::spawn(drain_incoming(incoming));
+    let connect_state = state.clone();
+    let connect_task = tokio::spawn(connect::drain_incoming(connect_state, incoming));
 
     let session = Arc::new(Session {
         id: state.next_session_id(),
@@ -266,7 +268,9 @@ async fn handle_register(
 
     let outcome = register_tunnels(state, session, specs).await;
 
-    if !outcome.registered.is_empty() {
+    // Connect sessions register zero tunnels but still need the relay's
+    // identity. Only skip the reply when *every* requested tunnel failed.
+    if !outcome.registered.is_empty() || outcome.errors.is_empty() {
         let relay = RelayInfo {
             version: state.cfg.version.clone(),
             base_domain: state.cfg.base_domain.clone(),
@@ -341,14 +345,7 @@ async fn register_tunnels(
 
         let route = match spec.kind {
             TunnelKind::Http { host_header } => RouteKind::Http { host_header },
-            TunnelKind::Tcp { .. } => {
-                outcome.errors.push(RegisterError {
-                    tunnel_id: Some(tunnel_id.clone()),
-                    message: "TCP tunnels are not supported yet".to_string(),
-                    code: "unsupported".to_string(),
-                });
-                continue;
-            }
+            TunnelKind::Tcp { remote_port } => RouteKind::Tcp { remote_port },
         };
 
         let kind_str = route.kind_str().to_string();
@@ -392,6 +389,22 @@ async fn register_tunnels(
             },
         };
 
+        let tcp_binding = match &route {
+            RouteKind::Tcp { remote_port } => match tcp::bind(&state.cfg, *remote_port).await {
+                Ok(binding) => Some(binding),
+                Err(err) => {
+                    outcome.errors.push(RegisterError {
+                        tunnel_id: Some(tunnel_id.clone()),
+                        message: err.message(),
+                        code: err.code().to_string(),
+                    });
+                    continue;
+                }
+            },
+            RouteKind::Http { .. } => None,
+        };
+        let tcp_port = tcp_binding.as_ref().map(|(_, port)| *port);
+
         let created_at = now_ms();
         let record_id = state
             .store
@@ -422,23 +435,36 @@ async fn register_tunnels(
             .write()
             .unwrap()
             .insert(name.clone(), tunnel.clone());
-        session.tunnels.lock().unwrap().push(tunnel);
+        session.tunnels.lock().unwrap().push(tunnel.clone());
+        if let Some((listener, _)) = tcp_binding {
+            tcp::spawn(tunnel, listener);
+        }
 
-        let url = format!(
-            "{}://{}.{}",
-            state.cfg.protocol, name, state.cfg.base_domain
-        );
-        let path_url = format!(
-            "{}://{}/_t/{}",
-            state.cfg.protocol, state.cfg.base_domain, name
-        );
+        let (url, path_url, tcp_addr) = match tcp_port {
+            Some(port) => (
+                None,
+                None,
+                Some(format!("{}:{}", tcp::public_host(&state.cfg), port)),
+            ),
+            None => (
+                Some(format!(
+                    "{}://{}.{}",
+                    state.cfg.protocol, name, state.cfg.base_domain
+                )),
+                Some(format!(
+                    "{}://{}/_t/{}",
+                    state.cfg.protocol, state.cfg.base_domain, name
+                )),
+                None,
+            ),
+        };
         outcome.registered.push(RegisteredTunnel {
             id: tunnel_id,
             name,
             kind: kind_str,
-            url: Some(url),
-            path_url: Some(path_url),
-            tcp_addr: None,
+            url,
+            path_url,
+            tcp_addr,
         });
     }
 
@@ -495,28 +521,6 @@ where
             Ok(None) => break,
             Err(_) => break,
         }
-    }
-}
-
-async fn drain_incoming(mut incoming: MuxIncoming) {
-    while let Some(mut stream) = incoming.accept().await {
-        tokio::spawn(async move {
-            match read_frame::<_, StreamOpen>(&mut stream).await {
-                Ok(Some(StreamOpen::Connect { target })) => {
-                    tracing::debug!(target = %target, "connect streams are not enabled yet");
-                    let _ = write_frame(
-                        &mut stream,
-                        &ConnectReply {
-                            ok: false,
-                            error: Some("connect is not enabled on this relay".to_string()),
-                        },
-                    )
-                    .await;
-                }
-                Ok(Some(_)) => {}
-                _ => {}
-            }
-        });
     }
 }
 

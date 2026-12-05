@@ -350,6 +350,7 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
         map.values()
             .map(|tunnel| ActiveTunnelView {
                 subdomain: tunnel.name.clone(),
+                kind: tunnel.kind.kind_str().to_string(),
                 url: format!(
                     "{}://{}.{}",
                     state.cfg.protocol, tunnel.name, state.cfg.base_domain

@@ -60,7 +60,7 @@ pub struct TestRelay {
 
 impl TestRelay {
     pub async fn start(token: Option<&str>) -> Self {
-        Self::start_with(token, 100 * 1024 * 1024, Duration::from_secs(5)).await
+        Self::start_cfg(0, token, |_| {}).await
     }
 
     pub async fn start_with(
@@ -68,20 +68,39 @@ impl TestRelay {
         max_body_bytes: u64,
         request_timeout: Duration,
     ) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        Self::start_cfg(0, token, move |cfg| {
+            cfg.max_body_bytes = max_body_bytes;
+            cfg.request_timeout = request_timeout;
+        })
+        .await
+    }
+
+    /// Start on a specific port (`0` = ephemeral). Used to restart a relay on
+    /// the same address.
+    pub async fn start_on(port: u16, token: Option<&str>) -> Self {
+        Self::start_cfg(port, token, |_| {}).await
+    }
+
+    pub async fn start_cfg(
+        port: u16,
+        token: Option<&str>,
+        configure: impl FnOnce(&mut RelayConfig),
+    ) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let base_domain = format!("localhost:{port}");
-        let cfg = RelayConfig {
-            base_domain: base_domain.clone(),
+        let mut cfg = RelayConfig {
+            base_domain: format!("localhost:{port}"),
             token: token.map(str::to_string),
             protocol: "http".to_string(),
             db_path: Some(std::path::PathBuf::from(":memory:")),
             trusted_proxy: false,
             wildcard_tls: false,
-            request_timeout,
-            max_body_bytes,
+            request_timeout: Duration::from_secs(5),
+            max_body_bytes: 100 * 1024 * 1024,
             ..Default::default()
         };
+        configure(&mut cfg);
+        let base_domain = cfg.base_domain.clone();
         let shutdown = CancellationToken::new();
         let shutdown_future = shutdown.clone();
         let task = tokio::spawn(async move {
@@ -110,6 +129,15 @@ pub fn http_spec(id: &str, name: Option<&str>) -> TunnelSpec {
     TunnelSpec {
         id: id.to_string(),
         kind: TunnelKind::Http { host_header: None },
+        name: name.map(str::to_string),
+        force: false,
+    }
+}
+
+pub fn tcp_spec(id: &str, name: Option<&str>, remote_port: Option<u16>) -> TunnelSpec {
+    TunnelSpec {
+        id: id.to_string(),
+        kind: TunnelKind::Tcp { remote_port },
         name: name.map(str::to_string),
         force: false,
     }
