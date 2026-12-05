@@ -1,14 +1,15 @@
 //! `railgate plugin list|path|install`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use railgate_plugin::host::{list_plugins, plugins_dir, NoopUi, PluginProcess};
 use railgate_plugin::types::{Capability, InitializeResult};
+use sha2::{Digest, Sha256};
 
-use crate::ui::{print_table, Style};
+use crate::ui::{print_success, print_table, Style};
 
 pub async fn list(style: Style) -> Result<()> {
     let plugins = list_plugins();
@@ -63,22 +64,164 @@ pub fn path(style: Style) -> Result<()> {
     Ok(())
 }
 
-pub fn install(style: Style, name: Option<String>) -> Result<()> {
-    let file = match name.as_deref().filter(|name| !name.trim().is_empty()) {
-        Some(name) => format!("railgate-{name}"),
-        None => "railgate-<name>".to_owned(),
+/// Install a plugin from a local `railgate-<name>` executable or an
+/// http(s) URL. The file is copied to the user plugin directory and must pass
+/// an `initialize` handshake (5s timeout) before it is kept.
+pub async fn install(style: Style, source: String, sha256: Option<String>) -> Result<()> {
+    let source = source.trim().to_owned();
+    if source.is_empty() {
+        bail!("expected a path to a `railgate-<name>` executable or an http(s) URL");
+    }
+    let name = plugin_name_from_source(&source)?;
+    let expected_hash = sha256.as_deref().map(parse_sha256).transpose()?;
+
+    let bytes = if is_http_url(&source) {
+        download(&source).await?
+    } else {
+        if source.contains("://") {
+            bail!("unsupported URL scheme; only http:// and https:// downloads are supported");
+        }
+        std::fs::read(&source)
+            .with_context(|| format!("could not read plugin executable {source:?}"))?
     };
-    println!("  {}", style.yellow("plugin install is coming soon."));
-    println!();
-    println!("  To install a plugin today, put an executable named");
-    println!("  {} in one of these directories:", style.bold(&file));
-    println!();
-    print_search_paths(style);
-    println!();
-    println!(
-        "  {}",
-        style.dim("plugins speak JSON-RPC over stdio; see docs/v2/DESIGN.md")
+
+    if let Some(expected) = expected_hash {
+        let actual = sha256_hex(&bytes);
+        if actual != expected {
+            bail!("sha256 mismatch: expected {expected}, got {actual}");
+        }
+    }
+
+    let dir = plugins_dir().ok_or_else(|| {
+        anyhow::anyhow!("cannot determine the user plugin directory (set HOME or XDG_CONFIG_HOME)")
+    })?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("could not create plugin directory {}", dir.display()))?;
+    let target = dir.join(format!("railgate-{name}"));
+    let temp = dir.join(format!(".railgate-{name}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, &bytes).with_context(|| format!("could not write {}", temp.display()))?;
+    set_executable(&temp)?;
+    if target.exists() {
+        std::fs::remove_file(&target)
+            .with_context(|| format!("could not replace {}", target.display()))?;
+    }
+    std::fs::rename(&temp, &target)
+        .with_context(|| format!("could not install {}", target.display()))?;
+
+    let ui: Arc<dyn railgate_plugin::PluginUi> = Arc::new(NoopUi);
+    let verify_path = target.clone();
+    let verified = tokio::time::timeout(Duration::from_secs(5), async move {
+        let process = PluginProcess::spawn(&verify_path, ui).await?;
+        let info = process.initialize().await?;
+        let _ = process.shutdown().await;
+        Ok::<_, railgate_plugin::PluginError>(info)
+    })
+    .await;
+
+    let info = match verified {
+        Ok(Ok(info)) => info,
+        Ok(Err(err)) => {
+            let _ = std::fs::remove_file(&target);
+            bail!("the plugin failed its initialize handshake: {err}");
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&target);
+            bail!("the plugin did not answer initialize within 5s; not installed");
+        }
+    };
+
+    print_success(
+        style,
+        &format!(
+            "installed {} {} [{}] at {}",
+            info.name,
+            info.version,
+            capabilities_label(&info),
+            target.display()
+        ),
     );
+    Ok(())
+}
+
+fn is_http_url(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn plugin_name_from_source(source: &str) -> Result<String> {
+    let file_name = if is_http_url(source) {
+        source
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(source)
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+    } else {
+        Path::new(source)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+    };
+    let Some(name) = file_name.strip_prefix("railgate-") else {
+        bail!(
+            "plugin executable must be named `railgate-<name>` (for example              `railgate-cloudflare`), got {file_name:?}"
+        );
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    {
+        bail!("plugin name {name:?} must match `[a-z0-9-]+`");
+    }
+    Ok(name.to_owned())
+}
+
+fn parse_sha256(raw: &str) -> Result<String> {
+    let hash = raw.trim().to_ascii_lowercase();
+    if hash.len() != 64 || !hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        bail!("--sha256 must be 64 hexadecimal characters");
+    }
+    Ok(hash)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+async fn download(url: &str) -> Result<Vec<u8>> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("railgate/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("could not build HTTP client")?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("could not download {url}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("download failed: {url} returned HTTP {status}");
+    }
+    Ok(response
+        .bytes()
+        .await
+        .with_context(|| format!("could not read download from {url}"))?
+        .to_vec())
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("could not chmod {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -124,4 +267,37 @@ fn capabilities_label(info: &InitializeResult) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_names_from_paths_and_urls() {
+        assert_eq!(
+            plugin_name_from_source("/tmp/railgate-cloudflare").unwrap(),
+            "cloudflare"
+        );
+        assert_eq!(
+            plugin_name_from_source("https://example.com/bin/railgate-namecheap?raw=1").unwrap(),
+            "namecheap"
+        );
+        assert!(plugin_name_from_source("/tmp/not-a-plugin").is_err());
+        assert!(plugin_name_from_source("/tmp/railgate-").is_err());
+        assert!(plugin_name_from_source("/tmp/railgate-Cloudflare").is_err());
+        assert!(plugin_name_from_source("https://example.com/").is_err());
+    }
+
+    #[test]
+    fn sha256_requires_64_hex_characters() {
+        let hash = "a".repeat(64);
+        assert_eq!(parse_sha256(&hash).unwrap(), hash);
+        assert!(parse_sha256("abc").is_err());
+        assert!(parse_sha256(&"z".repeat(64)).is_err());
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
 }

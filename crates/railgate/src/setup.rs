@@ -12,7 +12,12 @@ use crate::config::{self, RelayConfig, CONFIG_VERSION};
 use crate::pluginutil::{ensure_authenticated, require_capability, spawn_initialized};
 use crate::relay_http::verify_relay;
 use crate::relay_url::normalize_relay_url;
-use crate::ui::{print_warning, Style};
+use crate::ui::{print_fatal, print_info, print_warning, Style};
+
+/// Shown when `setup --manual` finds a v0.6 (protocol 2) relay. The Rust
+/// client only speaks protocol 3, so this is not a warning: tunnelling cannot
+/// work against that relay.
+pub const LEGACY_RELAY_MESSAGE: &str = "This relay runs railgate v0.6 (protocol 2). The v2 CLI needs a v2 relay — upgrade the relay (see docs/v2/MIGRATING.md) or keep using `npx railgate@0.6`.";
 
 #[derive(Debug, Clone, Default)]
 pub struct SetupOptions {
@@ -20,15 +25,26 @@ pub struct SetupOptions {
     pub manual: bool,
     /// Hosting provider plugin (defaults to `railway`).
     pub provider: Option<String>,
-    /// Relay config entry name.
+    /// Relay config entry name (`--name`).
     pub name: Option<String>,
+    /// Global `--relay-name`; accepted as an alias for `--name`.
+    pub relay_name: Option<String>,
 }
 
-pub async fn run(options: SetupOptions, style: Style) -> Result<()> {
-    let name = options.name.clone().unwrap_or_else(|| "default".to_owned());
+/// `--name` wins over the global `--relay-name`; both default to `default`.
+pub fn resolve_name(name: Option<&str>, relay_name: Option<&str>) -> Result<String> {
+    let name = match name {
+        Some(name) => name,
+        None => relay_name.unwrap_or("default"),
+    };
     if name.trim().is_empty() {
         bail!("relay name must not be empty");
     }
+    Ok(name.to_owned())
+}
+
+pub async fn run(options: SetupOptions, style: Style) -> Result<()> {
+    let name = resolve_name(options.name.as_deref(), options.relay_name.as_deref())?;
     if options.manual {
         run_manual(&name, style).await
     } else {
@@ -70,9 +86,20 @@ async fn run_manual(name: &str, style: Style) -> Result<()> {
 
     let whoami = verified.whoami;
     if verified.legacy {
+        print_fatal(style, LEGACY_RELAY_MESSAGE, &[]);
+        let save = cliclack::confirm(
+            "Save this legacy relay anyway? Tunnel commands will fail until the relay is upgraded.",
+        )
+        .initial_value(false)
+        .interact()
+        .context("setup cancelled")?;
+        if !save {
+            print_info(style, "legacy relay not saved");
+            return Ok(());
+        }
         print_warning(
             style,
-            "this relay only speaks protocol v2; railgate v2 features may not work. Upgrade the relay when you can.",
+            "saving the legacy relay; `railgate http/tcp/connect/up` will not work against it",
         );
     }
 
@@ -229,4 +256,25 @@ fn save_relay(name: &str, relay: RelayConfig) -> Result<PathBuf> {
     config.relays.insert(name.to_owned(), relay);
     config::save(&config)?;
     config::config_path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_flag_wins_over_relay_name_alias() {
+        assert_eq!(resolve_name(Some("work"), Some("other")).unwrap(), "work");
+        assert_eq!(resolve_name(None, Some("other")).unwrap(), "other");
+        assert_eq!(resolve_name(None, None).unwrap(), "default");
+        assert!(resolve_name(Some("   "), None).is_err());
+    }
+
+    #[test]
+    fn legacy_message_is_explicit_and_exact() {
+        assert!(LEGACY_RELAY_MESSAGE.contains("railgate v0.6 (protocol 2)"));
+        assert!(LEGACY_RELAY_MESSAGE.contains("needs a v2 relay"));
+        assert!(LEGACY_RELAY_MESSAGE.contains("docs/v2/MIGRATING.md"));
+        assert!(LEGACY_RELAY_MESSAGE.contains("npx railgate@0.6"));
+    }
 }
