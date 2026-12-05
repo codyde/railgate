@@ -21,6 +21,7 @@ pub(crate) struct DashboardData {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ActiveTunnelView {
     pub subdomain: String,
+    pub kind: String,
     pub url: String,
     pub client_ip: Option<String>,
     pub opened_at: i64,

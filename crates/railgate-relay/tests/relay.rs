@@ -332,6 +332,7 @@ async fn serves_dashboard_and_tunnels_api() {
     let active = data["active"].as_array().unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0]["subdomain"], "dash");
+    assert_eq!(active[0]["kind"], "http");
     assert_eq!(active[0]["requestCount"], 1);
     assert!(active[0]["url"].as_str().unwrap().contains("dash."));
     assert!(active[0]["wsConnections"].is_number());
@@ -423,6 +424,64 @@ async fn times_out_when_the_tunnel_never_responds() {
         http_request(relay.port, &relay.host("hang"), Method::GET, "/hang", None).await;
     assert_eq!(status, 504);
     assert_eq!(&body[..], "Tunnel request timed out\n".as_bytes());
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_registration_reports_configuration_and_port_errors() {
+    // No RAILGATE_TCP_PORTS: clearly disabled.
+    let relay = TestRelay::start(None).await;
+    let err = match try_connect(&relay, vec![tcp_spec("tcp", Some("tcp-off"), None)], "one").await {
+        Ok(_) => panic!("tcp must be disabled without RAILGATE_TCP_PORTS"),
+        Err(err) => err,
+    };
+    assert!(err.contains("disabled"), "unexpected error: {err}");
+    relay.stop().await;
+
+    // With a range: a requested port is honored, a second claim is rejected,
+    // and ports outside the range are rejected.
+    let relay = TestRelay::start_cfg(0, None, |cfg| {
+        cfg.tcp_ports = Some("61610-61620".to_string());
+        cfg.tcp_host = Some("127.0.0.1".to_string());
+    })
+    .await;
+
+    let first = connect_tunnel(
+        &relay,
+        vec![tcp_spec("tcp", Some("tcp-one"), Some(61610))],
+        "one",
+    )
+    .await;
+    assert_eq!(first.registered[0].kind, "tcp");
+    assert_eq!(
+        first.registered[0].tcp_addr.as_deref(),
+        Some("127.0.0.1:61610")
+    );
+
+    let err = match try_connect(
+        &relay,
+        vec![tcp_spec("tcp", Some("tcp-two"), Some(61610))],
+        "two",
+    )
+    .await
+    {
+        Ok(_) => panic!("the port is already taken"),
+        Err(err) => err,
+    };
+    assert!(err.contains("unavailable"), "unexpected error: {err}");
+
+    let err = match try_connect(
+        &relay,
+        vec![tcp_spec("tcp", Some("tcp-out"), Some(61000))],
+        "three",
+    )
+    .await
+    {
+        Ok(_) => panic!("port outside RAILGATE_TCP_PORTS must fail"),
+        Err(err) => err,
+    };
+    assert!(err.contains("unavailable"), "unexpected error: {err}");
+
     relay.stop().await;
 }
 

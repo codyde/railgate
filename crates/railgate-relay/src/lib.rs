@@ -14,6 +14,7 @@ pub mod config;
 pub mod store;
 
 mod body;
+mod connect;
 mod dashboard;
 mod forward;
 mod path_mode;
@@ -21,6 +22,7 @@ mod pool;
 mod server;
 mod session;
 mod state;
+mod tcp;
 
 pub use config::RelayConfig;
 pub use server::{serve, serve_with_shutdown, RelayHandle};
