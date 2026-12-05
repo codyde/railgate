@@ -38,7 +38,10 @@ const MIN_STREAM_WINDOW: usize = 256 * 1024;
 
 impl Default for MuxConfig {
     fn default() -> Self {
-        Self { max_streams: 512, connection_window: 128 * 1024 * 1024 }
+        Self {
+            max_streams: 512,
+            connection_window: 128 * 1024 * 1024,
+        }
     }
 }
 
@@ -73,7 +76,8 @@ impl Mux {
         let mut ycfg = yamux::Config::default();
         ycfg.set_max_num_streams(cfg.max_streams);
         ycfg.set_max_connection_receive_window(Some(
-            cfg.connection_window.max(MIN_STREAM_WINDOW * cfg.max_streams),
+            cfg.connection_window
+                .max(MIN_STREAM_WINDOW * cfg.max_streams),
         ));
         let mode = match side {
             Side::Client => yamux::Mode::Client,

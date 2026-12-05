@@ -56,7 +56,10 @@ pub enum StreamOpen {
         peer: Option<String>,
     },
     /// relay → client. Raw TCP bytes for a TCP tunnel.
-    Tcp { tunnel: String, peer: Option<String> },
+    Tcp {
+        tunnel: String,
+        peer: Option<String>,
+    },
     /// client → relay. Ask the relay to dial `target` ("host:port") from its
     /// network (e.g. a Railway private-network service). The relay answers
     /// with one [`ConnectReply`] frame, then the stream carries raw bytes.
@@ -115,8 +118,12 @@ pub enum ClientControl {
         client_version: String,
         tunnels: Vec<TunnelSpec>,
     },
-    Ping { nonce: u64 },
-    Pong { nonce: u64 },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
 }
 
 /// relay → client, on the control stream.
@@ -144,8 +151,12 @@ pub enum RelayControl {
     /// One completed HTTP exchange, emitted by the relay (which sees the
     /// parsed request) so the client can print a request log without parsing.
     RequestLog(RequestLog),
-    Ping { nonce: u64 },
-    Pong { nonce: u64 },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -202,8 +213,7 @@ mod tests {
 
     #[test]
     fn tunnel_spec_defaults() {
-        let t: TunnelSpec =
-            serde_json::from_str(r#"{"id":"db","kind":{"type":"tcp"}}"#).unwrap();
+        let t: TunnelSpec = serde_json::from_str(r#"{"id":"db","kind":{"type":"tcp"}}"#).unwrap();
         assert_eq!(t.kind, TunnelKind::Tcp { remote_port: None });
         assert!(!t.force);
         assert!(t.name.is_none());

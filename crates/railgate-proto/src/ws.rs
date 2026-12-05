@@ -25,7 +25,11 @@ pub struct WsByteStream<S> {
 
 impl<S> WsByteStream<S> {
     pub fn new(inner: WebSocketStream<S>) -> Self {
-        Self { inner, pending: Bytes::new(), eof: false }
+        Self {
+            inner,
+            pending: Bytes::new(),
+            eof: false,
+        }
     }
 }
 
