@@ -309,6 +309,7 @@ async fn accept_v3(
         );
     };
     let accept = derive_accept_key(key.as_bytes());
+    let client_ip = effective_client_ip(&state, &headers, peer);
 
     tokio::spawn(async move {
         match upgrade.await {
@@ -316,7 +317,7 @@ async fn accept_v3(
                 let stream =
                     WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
                         .await;
-                session::run_session(state, WsByteStream::new(stream), Some(peer)).await;
+                session::run_session(state, WsByteStream::new(stream), Some(client_ip)).await;
             }
             Err(err) => {
                 tracing::debug!(error = %err, "v3 websocket upgrade failed");
@@ -420,6 +421,23 @@ fn token_matches(provided: &str, expected: &str) -> bool {
     let provided = Sha256::digest(provided.as_bytes());
     let expected = Sha256::digest(expected.as_bytes());
     provided.ct_eq(&expected).into()
+}
+
+/// Visitor address for logs/dashboard. Behind a trusted proxy (Railway), the
+/// first `X-Forwarded-For` hop is the real client.
+fn effective_client_ip(state: &RelayState, headers: &HeaderMap, peer: SocketAddr) -> String {
+    if state.cfg.trusted_proxy {
+        if let Some(first) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|xff| xff.split(',').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return first.to_string();
+        }
+    }
+    peer.ip().to_string()
 }
 
 fn extract_subdomain(host: &str, base_domain: &str) -> Option<String> {

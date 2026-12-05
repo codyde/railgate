@@ -1,7 +1,6 @@
 //! v3 tunnel sessions: WebSocket → yamux → control stream + tunnel registry.
 
 use std::io;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -85,11 +84,11 @@ where
 pub(crate) async fn run_session<S>(
     state: SharedState,
     ws: WsByteStream<S>,
-    peer: Option<SocketAddr>,
+    client_ip: Option<String>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let peer_ip = peer.map(|p| p.ip().to_string());
+    let session_peer = client_ip.clone();
     let close = CancellationToken::new();
     let io = ManagedIo {
         inner: ws,
@@ -127,7 +126,7 @@ pub(crate) async fn run_session<S>(
         mux: mux.clone(),
         control_tx: control_tx.clone(),
         tunnels: std::sync::Mutex::new(Vec::new()),
-        peer: peer_ip.clone(),
+        peer: session_peer.clone(),
         alive: AtomicBool::new(true),
         cancel: CancellationToken::new(),
     });
