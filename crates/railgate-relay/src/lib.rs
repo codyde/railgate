@@ -13,6 +13,7 @@
 pub mod config;
 pub mod store;
 
+mod access;
 mod body;
 mod connect;
 mod dashboard;

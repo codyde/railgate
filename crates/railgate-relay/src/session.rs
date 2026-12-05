@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio::time::{interval_at, timeout, Instant as TokioInstant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{self, AccessPolicy, Principal};
 use crate::pool::Pool;
 use crate::state::{RouteKind, Session, SharedState, Tunnel};
 use crate::store::now_ms;
@@ -84,6 +85,7 @@ where
 
 pub(crate) async fn run_session<S>(
     state: SharedState,
+    principal: Arc<Principal>,
     ws: WsByteStream<S>,
     client_ip: Option<String>,
 ) where
@@ -121,7 +123,12 @@ pub(crate) async fn run_session<S>(
     // Client-opened streams (`Connect` later) must still be accepted so yamux
     // can make progress.
     let connect_state = state.clone();
-    let connect_task = tokio::spawn(connect::drain_incoming(connect_state, incoming));
+    let connect_principal = principal.clone();
+    let connect_task = tokio::spawn(connect::drain_incoming(
+        connect_state,
+        connect_principal,
+        incoming,
+    ));
 
     let session = Arc::new(Session {
         id: state.next_session_id(),
@@ -129,6 +136,7 @@ pub(crate) async fn run_session<S>(
         control_tx: control_tx.clone(),
         tunnels: std::sync::Mutex::new(Vec::new()),
         peer: session_peer.clone(),
+        principal,
         alive: AtomicBool::new(true),
         cancel: CancellationToken::new(),
     });
@@ -343,11 +351,43 @@ async fn register_tunnels(
             continue;
         }
 
-        let route = match spec.kind {
-            TunnelKind::Http { host_header } => RouteKind::Http { host_header },
-            TunnelKind::Tcp { remote_port } => RouteKind::Tcp { remote_port },
+        if let Some(message) = access::scope_error(&session.principal, &spec.kind) {
+            outcome.errors.push(RegisterError {
+                tunnel_id: Some(tunnel_id.clone()),
+                message,
+                code: "forbidden".to_string(),
+            });
+            continue;
+        }
+        let access_policy = match AccessPolicy::from_spec(&spec) {
+            Ok(policy) => Arc::new(policy),
+            Err(message) => {
+                outcome.errors.push(RegisterError {
+                    tunnel_id: Some(tunnel_id.clone()),
+                    message,
+                    code: "invalid-access-policy".to_string(),
+                });
+                continue;
+            }
         };
+        if let Some(name) = &requested {
+            if !session.principal.allows_name(name) {
+                outcome.errors.push(RegisterError {
+                    tunnel_id: Some(tunnel_id.clone()),
+                    message: format!(
+                        "token \"{}\" may not claim the name \"{name}\"",
+                        session.principal.name
+                    ),
+                    code: "name-forbidden".to_string(),
+                });
+                continue;
+            }
+        }
 
+        let route = match spec.kind {
+            TunnelKind::Http { host_header, .. } => RouteKind::Http { host_header },
+            TunnelKind::Tcp { remote_port, .. } => RouteKind::Tcp { remote_port },
+        };
         let kind_str = route.kind_str().to_string();
         let mut conflict = false;
         if let Some(name) = &requested {
@@ -381,12 +421,36 @@ async fn register_tunnels(
 
         let name = match requested.take() {
             Some(name) => name,
-            None => loop {
-                let candidate = format!("{:08x}", rand::random::<u32>());
-                if state.tunnel(&candidate).is_none() {
-                    break candidate;
+            None => {
+                let mut chosen = None;
+                for _ in 0..200 {
+                    match session.principal.auto_name() {
+                        Some(candidate)
+                            if candidate != DASHBOARD_SUBDOMAIN
+                                && state.tunnel(&candidate).is_none() =>
+                        {
+                            chosen = Some(candidate);
+                            break;
+                        }
+                        Some(_) => continue,
+                        None => break,
+                    }
                 }
-            },
+                match chosen {
+                    Some(name) => name,
+                    None => {
+                        outcome.errors.push(RegisterError {
+                            tunnel_id: Some(tunnel_id.clone()),
+                            message: format!(
+                                "token \"{}\" cannot be auto-assigned a name matching its patterns; request an explicit name",
+                                session.principal.name
+                            ),
+                            code: "name-forbidden".to_string(),
+                        });
+                        continue;
+                    }
+                }
+            }
         };
 
         let tcp_binding = match &route {
@@ -422,6 +486,8 @@ async fn register_tunnels(
             session: Arc::downgrade(session),
             client_ip: session.peer.clone(),
             tcp_addr: tcp_addr.clone(),
+            access: access_policy,
+            token_name: session.principal.name.clone(),
             pool: Arc::new(Pool::new()),
             record_id,
             created_at,

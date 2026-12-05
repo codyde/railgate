@@ -104,7 +104,11 @@ impl LocalTunnel {
         Self::new(
             TunnelSpec {
                 id: id.into(),
-                kind: TunnelKind::Http { host_header: None },
+                kind: TunnelKind::Http {
+                    host_header: None,
+                    basic_auth: None,
+                    allow_ips: Vec::new(),
+                },
                 name: None,
                 force: false,
             },
@@ -117,7 +121,10 @@ impl LocalTunnel {
         Self::new(
             TunnelSpec {
                 id: id.into(),
-                kind: TunnelKind::Tcp { remote_port: None },
+                kind: TunnelKind::Tcp {
+                    remote_port: None,
+                    allow_ips: Vec::new(),
+                },
                 name: None,
                 force: false,
             },
@@ -134,6 +141,24 @@ impl LocalTunnel {
     /// Ask the relay to evict a live tunnel holding the requested name.
     pub fn with_force(mut self, force: bool) -> Self {
         self.spec.force = force;
+        self
+    }
+
+    /// Require HTTP basic auth (`user:password`) for visitors.
+    pub fn with_basic_auth(mut self, credentials: impl Into<String>) -> Self {
+        if let TunnelKind::Http { basic_auth, .. } = &mut self.spec.kind {
+            *basic_auth = Some(credentials.into());
+        }
+        self
+    }
+
+    /// Add a visitor IP allowlist entry (CIDR). Repeatable.
+    pub fn with_allow_ip(mut self, cidr: impl Into<String>) -> Self {
+        match &mut self.spec.kind {
+            TunnelKind::Http { allow_ips, .. } | TunnelKind::Tcp { allow_ips, .. } => {
+                allow_ips.push(cidr.into());
+            }
+        }
         self
     }
 }

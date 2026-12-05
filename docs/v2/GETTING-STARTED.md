@@ -132,6 +132,8 @@ railgate http 3000 -s my-app          # request a specific subdomain
 railgate http 3000 -s my-app --force  # take it from another live tunnel
 railgate http localhost:8080          # explicit local address
 railgate http 3000 --host-header localhost:3000
+railgate http 3000 --basic-auth user:pass
+railgate http 3000 --allow-ip 203.0.113.0/24 --allow-ip 10.0.0.0/8
 ```
 
 `--host-header` sets the `Host` header the relay sends to your local server;
@@ -139,12 +141,23 @@ the original visitor host remains available in `X-Forwarded-Host`. `--force`
 only affects a live conflicting tunnel; the displaced client receives a
 notice.
 
+`--basic-auth` requires visitors to supply HTTP basic credentials (401 with
+`WWW-Authenticate` otherwise). `--allow-ip` is repeatable and accepts IP
+addresses or CIDRs; disallowed visitors get 403. The relay decides the visitor
+IP using the same trusted-proxy rules as `X-Forwarded-For`; on a relay behind a
+proxy set `RAILGATE_TRUSTED_PROXY=true` (the default when `RAILWAY_*` is
+present).
+
 ## Expose a TCP service
 
 ```sh
 railgate tcp 5432
 railgate tcp 5432 --remote-port 20001
+railgate tcp 5432 --allow-ip 203.0.113.0/24
 ```
+
+`--allow-ip` (repeatable) drops connections from IPs outside the listed
+CIDRs before they reach the tunnel.
 
 The relay must be configured with a public port range, for example
 `RAILGATE_TCP_PORTS=20000-20100`. Without it, the relay rejects the tunnel with
@@ -204,6 +217,8 @@ tunnels:
     expose: "http://localhost:3000"
     subdomain: app
     host_header: localhost:3000
+    basic_auth: user:pass
+    allow_ips: ["203.0.113.0/24"]
 
   api:
     expose: "https://localhost:8080"
@@ -212,6 +227,7 @@ tunnels:
   db:
     expose: "tcp://localhost:5432"
     remote_port: 20001
+    allow_ips: ["10.0.0.0/8"]
 
   private-api:
     connect: "railway://api:8080"
@@ -236,6 +252,8 @@ Entry fields:
 | `subdomain` | HTTP only | Requested public name. |
 | `host_header` | HTTP only | `Host` header sent to the local server. |
 | `remote_port` | TCP only | Preferred public port. |
+| `basic_auth` | HTTP only | Require `user:password` basic auth from visitors. |
+| `allow_ips` | HTTP/TCP | Visitor IP/CIDR allowlist. |
 
 Unknown fields are rejected, as is mixing fields that do not apply (for
 example `remote_port` on an HTTP tunnel, or `subdomain` on `connect`). Requested

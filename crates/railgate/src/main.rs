@@ -63,6 +63,12 @@ enum Command {
         /// Host header the relay sends to your local server
         #[arg(long, value_name = "HOST")]
         host_header: Option<String>,
+        /// Require HTTP basic auth for visitors (user:password)
+        #[arg(long, value_name = "USER:PASS")]
+        basic_auth: Option<String>,
+        /// Allow a visitor IP/CIDR (repeatable)
+        #[arg(long, value_name = "CIDR")]
+        allow_ip: Vec<String>,
         #[command(flatten)]
         relay: RelayArgs,
         /// Hidden: shorten reconnect attempts (tests/debugging)
@@ -81,6 +87,9 @@ enum Command {
         /// Preferred public port on the relay
         #[arg(long, value_name = "PORT")]
         remote_port: Option<u16>,
+        /// Allow a visitor IP/CIDR (repeatable)
+        #[arg(long, value_name = "CIDR")]
+        allow_ip: Vec<String>,
         #[command(flatten)]
         relay: RelayArgs,
         #[arg(long, hide = true)]
@@ -270,6 +279,8 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             subdomain,
             force,
             host_header,
+            basic_auth,
+            allow_ip,
             relay,
             reconnect_attempts,
             reconnect_delay_ms,
@@ -284,7 +295,15 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             if let Some(host_header) = host_header.filter(|value| !value.trim().is_empty()) {
                 tunnel.spec.kind = TunnelKind::Http {
                     host_header: Some(host_header),
+                    basic_auth: None,
+                    allow_ips: Vec::new(),
                 };
+            }
+            if let Some(credentials) = basic_auth.filter(|value| !value.trim().is_empty()) {
+                tunnel = tunnel.with_basic_auth(credentials);
+            }
+            for cidr in allow_ip {
+                tunnel = tunnel.with_allow_ip(cidr);
             }
             let config = SessionConfig {
                 relay_url: resolved.url.clone(),
@@ -302,6 +321,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
         Command::Tcp {
             local,
             remote_port,
+            allow_ip,
             relay,
             reconnect_attempts,
             reconnect_delay_ms,
@@ -315,7 +335,11 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             if let Some(port) = remote_port {
                 tunnel.spec.kind = TunnelKind::Tcp {
                     remote_port: Some(port),
+                    allow_ips: Vec::new(),
                 };
+            }
+            for cidr in allow_ip {
+                tunnel = tunnel.with_allow_ip(cidr);
             }
             let config = SessionConfig {
                 relay_url: resolved.url.clone(),
@@ -378,6 +402,8 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                         target,
                         subdomain,
                         host_header,
+                        basic_auth,
+                        allow_ips,
                     } => {
                         let mut tunnel = LocalTunnel::http(name.clone(), target);
                         if let Some(subdomain) = subdomain {
@@ -386,7 +412,15 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                         if let Some(host_header) = host_header {
                             tunnel.spec.kind = TunnelKind::Http {
                                 host_header: Some(host_header),
+                                basic_auth: None,
+                                allow_ips: Vec::new(),
                             };
+                        }
+                        if let Some(credentials) = basic_auth {
+                            tunnel = tunnel.with_basic_auth(credentials);
+                        }
+                        for cidr in allow_ips {
+                            tunnel = tunnel.with_allow_ip(cidr);
                         }
                         tunnels.push(tunnel);
                     }
@@ -394,12 +428,17 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                         name,
                         target,
                         remote_port,
+                        allow_ips,
                     } => {
                         let mut tunnel = LocalTunnel::tcp(name.clone(), target);
                         if let Some(port) = remote_port {
                             tunnel.spec.kind = TunnelKind::Tcp {
                                 remote_port: Some(port),
+                                allow_ips: Vec::new(),
                             };
+                        }
+                        for cidr in allow_ips {
+                            tunnel = tunnel.with_allow_ip(cidr);
                         }
                         tunnels.push(tunnel);
                     }
