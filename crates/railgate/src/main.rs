@@ -63,6 +63,14 @@ enum Command {
         /// Host header the relay sends to your local server
         #[arg(long, value_name = "HOST")]
         host_header: Option<String>,
+        /// Enable the local traffic inspector (default 127.0.0.1:4040)
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "127.0.0.1:4040",
+            value_name = "ADDR"
+        )]
+        inspect: Option<String>,
         /// Require HTTP basic auth for visitors (user:password)
         #[arg(long, value_name = "USER:PASS")]
         basic_auth: Option<String>,
@@ -279,6 +287,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             subdomain,
             force,
             host_header,
+            inspect,
             basic_auth,
             allow_ip,
             relay,
@@ -305,6 +314,15 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             for cidr in allow_ip {
                 tunnel = tunnel.with_allow_ip(cidr);
             }
+            let inspector = match inspect {
+                Some(addr) => {
+                    let handle =
+                        railgate_client::start_inspector(connect::parse_listen(&addr)?).await?;
+                    tunnel = tunnel.with_inspector(handle.inspector());
+                    Some(handle)
+                }
+                None => None,
+            };
             let config = SessionConfig {
                 relay_url: resolved.url.clone(),
                 token: resolved.token.clone(),
@@ -315,8 +333,13 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 panel_title: "railgate tunnel active",
                 reconnect: tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
                 summary: SummaryMode::Requests,
+                inspector: inspector.as_ref().map(|handle| handle.addr()),
             };
-            tunnel::run_session(config).await
+            let code = tunnel::run_session(config).await;
+            if let Some(handle) = inspector {
+                handle.shutdown().await;
+            }
+            code
         }
         Command::Tcp {
             local,
@@ -351,6 +374,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 panel_title: "railgate tunnel active",
                 reconnect: tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
                 summary: SummaryMode::Connections,
+                inspector: None,
             };
             tunnel::run_session(config).await
         }
@@ -379,6 +403,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 panel_title: "railgate connect active",
                 reconnect: tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
                 summary: SummaryMode::Connections,
+                inspector: None,
             };
             tunnel::run_session(config).await
         }
@@ -395,6 +420,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
 
             let mut tunnels = Vec::new();
             let mut connects = Vec::new();
+            let mut inspector_handle: Option<railgate_client::InspectorHandle> = None;
             for entry in parsed {
                 match entry {
                     project::ParsedTunnel::Http {
@@ -404,6 +430,7 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                         host_header,
                         basic_auth,
                         allow_ips,
+                        inspect,
                     } => {
                         let mut tunnel = LocalTunnel::http(name.clone(), target);
                         if let Some(subdomain) = subdomain {
@@ -421,6 +448,19 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                         }
                         for cidr in allow_ips {
                             tunnel = tunnel.with_allow_ip(cidr);
+                        }
+                        if inspect {
+                            if inspector_handle.is_none() {
+                                inspector_handle = Some(
+                                    railgate_client::start_inspector(connect::parse_listen(
+                                        "4040",
+                                    )?)
+                                    .await?,
+                                );
+                            }
+                            tunnel = tunnel.with_inspector(
+                                inspector_handle.as_ref().expect("just set").inspector(),
+                            );
                         }
                         tunnels.push(tunnel);
                     }
@@ -469,8 +509,13 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 panel_title: "railgate tunnels active",
                 reconnect: tunnel::reconnect_policy(reconnect_attempts, reconnect_delay_ms),
                 summary: SummaryMode::Requests,
+                inspector: inspector_handle.as_ref().map(|handle| handle.addr()),
             };
-            tunnel::run_session(config).await
+            let code = tunnel::run_session(config).await;
+            if let Some(handle) = inspector_handle {
+                handle.shutdown().await;
+            }
+            code
         }
         Command::Setup {
             manual,

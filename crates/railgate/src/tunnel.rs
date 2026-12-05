@@ -55,6 +55,8 @@ pub struct SessionConfig {
     pub panel_title: &'static str,
     pub reconnect: ReconnectPolicy,
     pub summary: SummaryMode,
+    /// Address of the local inspector, shown in the panel when enabled.
+    pub inspector: Option<SocketAddr>,
 }
 
 impl SessionConfig {
@@ -229,6 +231,7 @@ struct Renderer {
     panel: PanelState,
     stats: Stats,
     summary: SummaryMode,
+    inspector: Option<SocketAddr>,
     fatal: bool,
     connected_once: bool,
     registered_once: bool,
@@ -259,6 +262,7 @@ impl Renderer {
             },
             stats: Stats::default(),
             summary: config.summary,
+            inspector: config.inspector,
             fatal: false,
             connected_once: false,
             registered_once: false,
@@ -495,6 +499,10 @@ impl Renderer {
             }
         }
 
+        if let Some(addr) = self.inspector {
+            lines.push(format!("Inspector: http://{addr}"));
+        }
+
         lines.push(String::new());
         lines.push("Press Ctrl+C to disconnect".to_owned());
 
@@ -604,6 +612,7 @@ mod tests {
             panel_title: "railgate tunnels active",
             reconnect: ReconnectPolicy::default(),
             summary: SummaryMode::Requests,
+            inspector: Some("127.0.0.1:4040".parse().unwrap()),
         }
     }
 
@@ -658,6 +667,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Press Ctrl+C to disconnect"), "{text}");
+        assert!(text.contains("Inspector: http://127.0.0.1:4040"), "{text}");
         assert!(notes.iter().any(|note| note.contains("path mode")));
     }
 

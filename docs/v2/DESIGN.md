@@ -160,7 +160,7 @@ Project file `railgate.yml` declares tunnels (`expose`/`connect`) for `railgate 
 
 ```
 railgate serve                       run a relay (env-configured)
-railgate http <port> [-s name] [-f]  expose local HTTP
+railgate http <port> [-s name] [-f] [--inspect[=addr]]  expose local HTTP
 railgate tcp <port> [--remote-port]  expose local TCP
 railgate connect <target> -l <addr>  reach a target from the relay's network
 railgate up [-c railgate.yml]        run all tunnels from a project file
