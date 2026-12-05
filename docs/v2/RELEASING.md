@@ -171,8 +171,11 @@ Full staging dry run:
 ```sh
 # build the plugin first
 npm ci && npm run build --workspace=@railgate/railway
-# create fake <target>/railgate binaries, then:
+# create fake <target>/railgate binaries, then (all platforms):
 node packaging/npm/build.mjs 2.0.0-alpha.0 /path/to/artifacts
+
+# Local single-platform check (only linux-x64 artifacts present):
+node packaging/npm/build.mjs 2.0.0-alpha.0 /path/to/artifacts linux-x64
 ```
 
 ### Publishing npm

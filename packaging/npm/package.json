@@ -9,6 +9,7 @@
   "files": [
     "bin/railgate.js",
     "plugins/railgate-railway",
+    "plugins/package.json",
     "README.md"
   ],
   "optionalDependencies": {
