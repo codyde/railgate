@@ -514,6 +514,7 @@ async fn register_tunnels(
             access: access_policy,
             token_name: session.principal.name.clone(),
             pool: Arc::new(Pool::new()),
+            fast_pool: Arc::new(crate::fastpath::FastPool::new()),
             record_id,
             created_at,
             request_count: Default::default(),

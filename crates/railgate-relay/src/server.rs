@@ -388,6 +388,7 @@ async fn route(
                 on_upgrade,
                 peer: Some(peer),
                 path_prefix,
+                version: parts.version,
             };
             if tunnel.v2.is_some() {
                 return crate::v2::forward(state, tunnel, forwarded).await;

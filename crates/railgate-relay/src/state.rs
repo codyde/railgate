@@ -54,6 +54,9 @@ pub(crate) struct Tunnel {
     /// Name of the relay token that registered this tunnel (never the token).
     pub(crate) token_name: String,
     pub(crate) pool: Arc<Pool>,
+    /// Idle connections for the experimental fast path (separate from the
+    /// hyper pool because the two cannot share a connection).
+    pub(crate) fast_pool: Arc<crate::fastpath::FastPool>,
     pub(crate) record_id: i64,
     pub(crate) created_at: i64,
     pub(crate) request_count: AtomicU64,
@@ -177,6 +180,7 @@ impl RelayState {
         let first = !tunnel.closed.swap(true, Ordering::SeqCst);
         tunnel.cancel.cancel();
         tunnel.pool.clear();
+        tunnel.fast_pool.clear();
 
         if let Some(session) = tunnel.session.upgrade() {
             let mut list = session.tunnels.lock().unwrap();

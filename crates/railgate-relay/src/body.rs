@@ -138,7 +138,7 @@ pub(crate) struct BodyFinish {
 }
 
 impl BodyFinish {
-    fn complete(self, bytes_out: u64) {
+    pub(crate) fn complete(self, bytes_out: u64) {
         if let Some(checkin) = self.checkin {
             checkin.checkin();
         }
@@ -177,7 +177,7 @@ impl BodyFinish {
         // `pending` drops here.
     }
 
-    fn aborted(self, bytes_out: u64) {
+    pub(crate) fn aborted(self, bytes_out: u64) {
         let duration = self.started.elapsed().as_secs_f64();
         let bytes_in = self.bytes_in.load(Ordering::Relaxed);
         self.metrics

@@ -30,6 +30,9 @@ pub struct RelayConfig {
     /// Print one JSON access log line per completed HTTP exchange
     /// (`RAILGATE_ACCESS_LOG=json`).
     pub access_log_json: bool,
+    /// Experimental: forward bodyless HTTP/1.1 requests without the hyper
+    /// tunnel-side client (`RAILGATE_FASTPATH=1`). Default off.
+    pub fastpath: bool,
     /// Static TLS certificate PEM (`RAILGATE_TLS_CERT`).
     pub tls_cert: Option<PathBuf>,
     /// Static TLS private key PEM (`RAILGATE_TLS_KEY`).
@@ -74,6 +77,15 @@ pub struct RelayConfig {
     pub version: String,
 }
 
+/// `RAILGATE_FASTPATH=1` enables the experimental fast path. Reading it in
+/// `Default` lets the integration suite exercise both modes by setting the
+/// environment for the whole test process.
+fn fastpath_env() -> bool {
+    std::env::var("RAILGATE_FASTPATH")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
@@ -86,6 +98,7 @@ impl Default for RelayConfig {
             self_addr: None,
             metrics_public: false,
             access_log_json: false,
+            fastpath: fastpath_env(),
             tls_cert: None,
             tls_key: None,
             http_redirect_port: None,
@@ -188,6 +201,7 @@ impl RelayConfig {
             access_log_json: env_string("RAILGATE_ACCESS_LOG")
                 .map(|value| value.eq_ignore_ascii_case("json"))
                 .unwrap_or(false),
+            fastpath: fastpath_env(),
             tls_cert: env_string("RAILGATE_TLS_CERT").map(PathBuf::from),
             tls_key: env_string("RAILGATE_TLS_KEY").map(PathBuf::from),
             http_redirect_port: env_string("RAILGATE_HTTP_REDIRECT_PORT")

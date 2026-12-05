@@ -51,6 +51,8 @@ pub(crate) struct ForwardRequest {
     pub(crate) peer: Option<SocketAddr>,
     /// `Some("/_t/<name>")` when served in path mode.
     pub(crate) path_prefix: Option<String>,
+    /// Visitor request version (HTTP/1.0 is excluded from the fast path).
+    pub(crate) version: Version,
 }
 
 pub(crate) fn text_response(status: StatusCode, message: &str) -> Response<RespBody> {
@@ -85,6 +87,8 @@ pub(crate) async fn forward(
         replica: state.replica_label(),
     });
     let is_upgrade = req.headers.contains_key(UPGRADE);
+    // Decide before the header map is moved out of `req` below.
+    let use_fast = crate::fastpath::eligible(&state.cfg, &req);
     let inflight = state.begin_request();
     let pending = PendingGuard::new(tunnel.clone());
     tunnel.request_count.fetch_add(1, Ordering::Relaxed);
@@ -123,6 +127,24 @@ pub(crate) async fn forward(
         if len > state.cfg.max_body_bytes {
             return text_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large\n");
         }
+    }
+
+    // Experimental fast path: bodyless HTTP/1.1 requests skip the hyper
+    // tunnel-side client entirely. See `fastpath` for the eligibility rules.
+    if use_fast {
+        let fast = crate::fastpath::FastRequest {
+            method: req.method,
+            method_str,
+            path: req.path,
+            headers,
+            peer: req.peer,
+            started,
+            metrics,
+            access_log,
+            pending,
+            inflight,
+        };
+        return crate::fastpath::forward(state, tunnel, fast).await;
     }
 
     let bytes_in = Arc::new(AtomicU64::new(0));
@@ -426,7 +448,7 @@ pub(crate) fn apply_forwarded_headers(
     }
 }
 
-fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
     if let Some(connection) = headers
         .get(CONNECTION)
         .and_then(|v| v.to_str().ok())

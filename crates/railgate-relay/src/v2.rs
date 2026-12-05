@@ -785,6 +785,7 @@ async fn register(
         access: Arc::new(AccessPolicy::default()),
         token_name: principal.name.clone(),
         pool: Arc::new(Pool::new()),
+        fast_pool: Arc::new(crate::fastpath::FastPool::new()),
         record_id,
         created_at,
         request_count: Default::default(),
@@ -1006,6 +1007,7 @@ pub(crate) async fn forward(
         on_upgrade,
         peer,
         path_prefix,
+        ..
     } = req;
 
     let started = std::time::Instant::now();

@@ -18,6 +18,7 @@ mod acme;
 mod body;
 mod connect;
 mod dashboard;
+mod fastpath;
 mod forward;
 mod metrics;
 mod path_mode;
@@ -39,5 +40,7 @@ pub(crate) const HTTP_MAX_BUF_SIZE: usize = 16 * 1024;
 pub(crate) const SERVER_HEADER: &str = concat!("railgate/", env!("CARGO_PKG_VERSION"));
 
 pub use config::RelayConfig;
+#[doc(hidden)]
+pub use fastpath::fastpath_hits;
 pub use server::{serve, serve_with_shutdown, RelayHandle};
 pub use store::TunnelRecord;
