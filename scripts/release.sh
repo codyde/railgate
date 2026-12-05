@@ -84,8 +84,10 @@ PY
 cargo metadata --format-version 1 --no-deps >/dev/null
 cargo update --workspace
 
-if git diff --quiet -- Cargo.lock; then
-  die "Cargo.lock did not change; workspace version update failed"
+# Re-releasing the version already in the workspace leaves Cargo.lock
+# unchanged, so check its content rather than whether it moved.
+if ! grep -A1 '^name = "railgate"$' Cargo.lock | grep -qx "version = \"$version\""; then
+  die "Cargo.lock does not record railgate $version; workspace version update failed"
 fi
 
 git add Cargo.toml Cargo.lock plugins/railway/package.json packaging/npm
