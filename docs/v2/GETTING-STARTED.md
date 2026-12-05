@@ -148,6 +148,21 @@ IP using the same trusted-proxy rules as `X-Forwarded-For`; on a relay behind a
 proxy set `RAILGATE_TRUSTED_PROXY=true` (the default when `RAILWAY_*` is
 present).
 
+### Inspect and replay requests
+
+```sh
+railgate http 3000 --inspect                 # http://127.0.0.1:4040
+railgate http 3000 --inspect=0.0.0.0:4040    # share on your LAN (be careful)
+```
+
+The inspector is a local dashboard served by the client. It observes HTTP/1.1
+bytes without delaying or changing the tunnel, keeps the last 500
+request/response pairs with 64 KiB body previews, and supports replaying a
+captured request directly to your local server. The tunnel panel prints the
+inspector URL. In `railgate.yml`, set `inspect: true` on an HTTP tunnel; all
+inspected tunnels in one `up` share `http://127.0.0.1:4040`. The inspector has
+no authentication, so do not bind it to a public interface.
+
 ## Expose a TCP service
 
 ```sh
