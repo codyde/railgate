@@ -91,6 +91,7 @@ pub(crate) async fn run_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let _session_guard = state.metrics.session(crate::metrics::Protocol::V3);
     let session_peer = client_ip.clone();
     let close = CancellationToken::new();
     let io = ManagedIo {
@@ -533,7 +534,7 @@ async fn register_tunnels(
             peers.invalidate(&name);
         }
         if let Some((listener, _)) = tcp_binding {
-            tcp::spawn(tunnel, listener);
+            tcp::spawn(tunnel, listener, state.metrics.clone());
         }
 
         let (url, path_url) = match tcp_port {

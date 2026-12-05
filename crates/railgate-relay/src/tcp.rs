@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use crate::config::RelayConfig;
+use crate::metrics::Metrics;
 use crate::state::Tunnel;
 
 #[derive(Debug)]
@@ -111,7 +112,7 @@ pub(crate) async fn bind(
 
 /// Accept connections for `tunnel` until it is retired/evicted. Killing the
 /// cancellation token drops the listener and frees the public port.
-pub(crate) fn spawn(tunnel: Arc<Tunnel>, listener: TcpListener) {
+pub(crate) fn spawn(tunnel: Arc<Tunnel>, listener: TcpListener, metrics: std::sync::Arc<Metrics>) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -123,6 +124,7 @@ pub(crate) fn spawn(tunnel: Arc<Tunnel>, listener: TcpListener) {
                             continue;
                         }
                         let _ = socket.set_nodelay(true);
+                        metrics.tcp_connection();
                         tunnel.request_count.fetch_add(1, Ordering::Relaxed);
                         let tunnel = tunnel.clone();
                         tokio::spawn(async move {

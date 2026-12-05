@@ -182,6 +182,8 @@ These are read by `RelayConfig::from_env()` at startup. Boolean values accept
 | `RAILGATE_PEERS_DNS` | unset | `hostname:port` re-resolved every 10 seconds; all A/AAAA records become peers (Railway private DNS). |
 | `RAILGATE_PEER_SECRET` | unset | Required when peers are configured. Authenticates peer-to-peer owner/evict/tunnels calls. |
 | `RAILGATE_SELF_ADDR` | unset | This replica's base URL, used to exclude itself from a static peer list. Self responses are also recognized by a random instance id. |
+| `RAILGATE_METRICS_PUBLIC` | `false` | Set to `1`/`true` to serve `/_railgate/metrics` without a bearer token. |
+| `RAILGATE_ACCESS_LOG` | unset | Set to `json` to print one JSON access-log line per completed HTTP exchange to stdout. |
 | `BASE_DOMAIN` | `RAILWAY_PUBLIC_DOMAIN`, else `localhost:<PORT>` | Public host suffix for tunnel URLs, e.g. `tunnels.example.com`. A port is allowed for local use. |
 | `RAILWAY_PUBLIC_DOMAIN` | unset | Fallback for `BASE_DOMAIN`. Railway sets this automatically. |
 | `PROTOCOL` | `http`; `https` when `BASE_DOMAIN` or `RAILWAY_PUBLIC_DOMAIN` is set | Scheme used in advertised tunnel URLs. Only `http` and `https` are recognized; this does not enable TLS. |
@@ -340,3 +342,49 @@ issuance belongs to your reverse proxy or hosting platform.
 
 Set `RAILGATE_TOKEN` for any internet-facing deployment and keep the SQLite
 directory backed up if you care about tunnel history.
+
+### Prometheus metrics
+
+`GET /_railgate/metrics` returns Prometheus text format. It requires a valid
+relay bearer token like the rest of the relay API; set
+`RAILGATE_METRICS_PUBLIC=1` to leave it unauthenticated (for a private scrape
+network only). Exported metrics:
+
+- `railgate_tunnels_active{kind="http|tcp"}`
+- `railgate_sessions_active{protocol="v2|v3"}`
+- `railgate_requests_total{tunnel_kind="http",status_class="2xx|3xx|4xx|5xx|error"}`
+- `railgate_request_duration_seconds` (histogram, 1 ms … 30 s buckets, no
+  per-tunnel labels)
+- `railgate_bytes_total{direction="in|out"}`
+- `railgate_tcp_connections_total`
+- `railgate_connect_total{result="ok|denied|error"}`
+- `railgate_peer_forwards_total{result="ok|error"}`
+- `railgate_auth_failures_total{kind="token|basic|ip"}`
+- `railgate_build_info{version="…"}`
+- `process_resident_memory_bytes` (Linux `/proc/self/status`)
+
+Counters use relaxed atomics and are maintained on the completed-exchange path;
+the text encoder and `/proc` read only happen when scraped.
+
+Example scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: railgate
+    metrics_path: /_railgate/metrics
+    authorization:
+      type: Bearer
+      credentials: "<RAILGATE_TOKEN>"
+    static_configs:
+      - targets: ["relay.example.com:3000"]
+```
+
+### JSON access logs
+
+With `RAILGATE_ACCESS_LOG=json`, every completed HTTP exchange prints one line:
+
+```json
+{"ts":1765000000000,"tunnel":"web","method":"GET","path":"/hello","status":200,"duration_ms":1.2,"bytes_in":0,"bytes_out":5,"client_ip":"203.0.113.9","replica":"local"}
+```
+
+It is off by default. The relay never logs request bodies or credentials.

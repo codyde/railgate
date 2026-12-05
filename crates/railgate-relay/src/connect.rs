@@ -51,6 +51,9 @@ async fn handle_connect(
     target: String,
 ) {
     if split_host_port(&target).is_none() {
+        state
+            .metrics
+            .connect_result(crate::metrics::ConnectResult::Error);
         reply(
             &mut stream,
             false,
@@ -61,12 +64,18 @@ async fn handle_connect(
     }
 
     if let Err(message) = access::connect_allowed(&state.cfg, &principal, &target) {
+        state
+            .metrics
+            .connect_result(crate::metrics::ConnectResult::Denied);
         reply(&mut stream, false, Some(message)).await;
         return;
     }
 
     match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
         Ok(Ok(mut socket)) => {
+            state
+                .metrics
+                .connect_result(crate::metrics::ConnectResult::Ok);
             let _ = socket.set_nodelay(true);
             if !reply(&mut stream, true, None).await {
                 return;
@@ -75,6 +84,9 @@ async fn handle_connect(
             let _ = stream.shutdown().await;
         }
         Ok(Err(err)) => {
+            state
+                .metrics
+                .connect_result(crate::metrics::ConnectResult::Error);
             reply(
                 &mut stream,
                 false,
@@ -83,6 +95,9 @@ async fn handle_connect(
             .await;
         }
         Err(_) => {
+            state
+                .metrics
+                .connect_result(crate::metrics::ConnectResult::Error);
             reply(
                 &mut stream,
                 false,
