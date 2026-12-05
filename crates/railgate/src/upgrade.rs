@@ -54,7 +54,9 @@ pub(crate) struct Release {
 #[derive(Debug, Clone, Deserialize)]
 struct ReleaseAsset {
     name: String,
-    #[serde(default, alias = "url")]
+    // GitHub assets carry both `url` (API endpoint) and `browser_download_url`;
+    // aliasing them makes serde reject real responses as duplicate fields.
+    #[serde(default)]
     browser_download_url: String,
 }
 
@@ -1055,5 +1057,21 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.version, "9.9.9");
         assert_eq!(manifest.assets["x86_64-unknown-linux-musl"].sha256, "abc");
+    }
+
+    #[test]
+    fn parses_github_release_assets_with_api_and_download_urls() {
+        // Shape of a real GitHub releases API response (trimmed).
+        let releases: Vec<Release> = serde_json::from_str(
+            r#"[{"tag_name":"v0.7.0-alpha.2","draft":false,"prerelease":true,
+                "assets":[{"url":"https://api.github.com/repos/codyde/railgate/releases/assets/1",
+                           "name":"manifest.json",
+                           "browser_download_url":"https://github.com/codyde/railgate/releases/download/v0.7.0-alpha.2/manifest.json"}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            releases[0].assets[0].browser_download_url,
+            "https://github.com/codyde/railgate/releases/download/v0.7.0-alpha.2/manifest.json"
+        );
     }
 }
