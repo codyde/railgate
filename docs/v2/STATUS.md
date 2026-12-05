@@ -1,8 +1,16 @@
-# railgate v2 — status (overnight build, 2026-12-05)
+# railgate — status (2026-12-05)
 
-Branch `v2` (79 commits on top of `main` 0.6.0). Nothing has been published:
-no npm release, no image push, no GitHub release, no live Railway/Cloudflare/
-Namecheap calls. Build log with screenshots: https://railgate-v2.hatchway.run/
+`main` is the Rust v2 line. Legacy Node v0.6 code and protocol-v2 compatibility
+were removed (no users). Prereleases `v0.7.0-alpha.1`…`alpha.4` are published on
+GitHub with binaries for 5 targets, `manifest.json`, and multi-arch relay images
+on `ghcr.io/codyde/railgate-relay`. npm is not published. No live Railway/
+Cloudflare/Namecheap calls have been made. Build log: https://railgate-v2.hatchway.run/
+
+**Upgrades** (`railgate upgrade`, docs/v2/UPGRADES.md) were verified end to end
+against real releases: alpha.3 → alpha.4 upgraded the CLI, all three plugins,
+and (via the printed docker steps) a self-hosted relay. `alpha.1` and `alpha.2`
+cannot self-upgrade (release-JSON parsing bug fixed in alpha.3) — reinstall from
+the releases page.
 
 ## What exists
 
@@ -33,17 +41,17 @@ CPU (1–4.5× depending on box drift; callgrind shows 139k → 66k relay
 instructions/request). The benchmark box's speed drifted up to ~3× between runs,
 so treat single runs as noise; `bench/run.sh` + interleaving is the method.
 
-## Decisions for you
+## Decided (2026-12-05, "we have no users")
 
-1. **Versioning**: crates say `0.7.0-alpha.1`, npm wrapper is stamped `2.0.0-alpha.0`.
-2. **Ship Phase 0** (`phase0-backpressure`) as 0.6.1 for current npm users?
-3. **Live verification** before release: Railway deploy/TCP proxy/redeploy via the
-   plugin, Cloudflare/Namecheap with real zones, Let's Encrypt staging.
-4. **npm install size** grows 1.1 MB → 11 MB (native binary instead of JS).
-5. **Raw HTTP passthrough** is the remaining lever for small-request CPU. An
-   experiment replacing only the tunnel-side hyper client (branch
-   `experiment/http-fastpath`) passed every test but cost +10.6% instructions,
-   so it was not merged.
+- One version for every component; releases are tags `v<version>` cut with `scripts/release.sh`.
+- Legacy Node packages, protocol v2 and the 0.6.1 backpressure release dropped.
+- npm stays unpublished until someone with the npm credentials flips `if: false` in release.yml.
+
+## Still open
+
+- Live verification: Railway deploy/upgrade/TCP proxy, real Cloudflare/Namecheap zones, Let's Encrypt staging.
+- npm install size (1.1 MB → 11 MB) once npm is published.
+- Raw HTTP passthrough for small-request CPU (see `experiment/http-fastpath`).
 
 ## Known gaps
 
