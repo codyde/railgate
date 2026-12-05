@@ -23,6 +23,7 @@ mod server;
 mod session;
 mod state;
 mod tcp;
+mod v2;
 
 pub use config::RelayConfig;
 pub use server::{serve, serve_with_shutdown, RelayHandle};

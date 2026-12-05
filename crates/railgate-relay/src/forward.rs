@@ -327,7 +327,7 @@ async fn acquire_connection(
 
 /// Standard reverse-proxy headers, matching `addForwardedHeaders` in
 /// `relay/src/server.ts`. Appends to an existing `X-Forwarded-For` chain.
-fn apply_forwarded_headers(
+pub(crate) fn apply_forwarded_headers(
     headers: &mut HeaderMap,
     original_host: Option<&str>,
     peer: Option<&SocketAddr>,
@@ -416,7 +416,7 @@ fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
     }
 }
 
-fn rewrite_response_headers(headers: &mut HeaderMap, prefix: &str) {
+pub(crate) fn rewrite_response_headers(headers: &mut HeaderMap, prefix: &str) {
     if let Some(location) = headers.get(LOCATION).and_then(|v| v.to_str().ok()) {
         let rewritten = path_mode::rewrite_location(location, prefix);
         if let Ok(value) = HeaderValue::from_str(&rewritten) {
