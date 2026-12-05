@@ -40,6 +40,22 @@ pub const TUNNELS_API_PATH: &str = "/_railgate/api/tunnels";
 /// Reserved subdomain that always serves the dashboard.
 pub const DASHBOARD_SUBDOMAIN: &str = "dashboard";
 
+/// WebSocket read buffer for tunnel sessions.
+///
+/// tungstenite zero-fills its read buffer up to `read_buffer_size` on every
+/// read (`FrameCodec::read_in`), so the 128 KiB default costs a 128 KiB
+/// memset per WebSocket message — far more than a small yamux frame needs.
+/// 16 KiB still covers typical frames in one read and splits bulk frames
+/// (64 KiB) into a handful of reads whose total zero-fill equals the payload.
+pub const WS_READ_BUFFER: usize = 16 * 1024;
+
+/// WebSocket settings shared by the relay and the tunnel client.
+pub fn tunnel_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    config.read_buffer_size = WS_READ_BUFFER;
+    config
+}
+
 /// First frame on every yamux stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]

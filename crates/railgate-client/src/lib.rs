@@ -520,7 +520,8 @@ where
     }
 
     // `disable_nagle = true`: tunnel traffic is small and latency-sensitive.
-    let connect = connect_async_with_config(request, None, true);
+    let connect =
+        connect_async_with_config(request, Some(railgate_proto::tunnel_ws_config()), true);
     let (ws, _response) = tokio::select! {
         _ = &mut *shutdown => return Err(AttemptError::Shutdown),
         result = connect => match result {
