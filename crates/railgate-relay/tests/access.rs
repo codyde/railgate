@@ -309,6 +309,7 @@ async fn token_connect_scope_intersects_the_relay_allowlist() {
         target: allowed_addr.to_string(),
         listen: "127.0.0.1:0".parse().unwrap(),
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
     let listen = wait_listening(&mut allowed.events).await;
     let mut socket = TcpStream::connect(listen).await.unwrap();
@@ -323,6 +324,7 @@ async fn token_connect_scope_intersects_the_relay_allowlist() {
         target: denied_addr.to_string(),
         listen: "127.0.0.1:0".parse().unwrap(),
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
     let listen = wait_listening(&mut denied.events).await;
     let mut socket = TcpStream::connect(listen).await.unwrap();

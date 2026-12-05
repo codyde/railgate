@@ -50,6 +50,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -70,7 +71,9 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Error as WsError;
-use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 
 pub mod inspect;
 
@@ -227,6 +230,8 @@ pub struct ClientConfig {
     /// Services to expose. `spec.id` must be unique within the session.
     pub tunnels: Vec<LocalTunnel>,
     pub reconnect: ReconnectPolicy,
+    /// Extra PEM CA to trust for a private/self-signed relay (`RAILGATE_CA_FILE`).
+    pub ca_file: Option<PathBuf>,
 }
 
 impl ClientConfig {
@@ -236,6 +241,7 @@ impl ClientConfig {
             token: None,
             tunnels,
             reconnect: ReconnectPolicy::default(),
+            ca_file: None,
         }
     }
 
@@ -257,6 +263,8 @@ pub struct ConnectConfig {
     /// from [`ClientEvent::Listening`].
     pub listen: SocketAddr,
     pub reconnect: ReconnectPolicy,
+    /// Extra PEM CA to trust for a private/self-signed relay.
+    pub ca_file: Option<PathBuf>,
 }
 
 impl ConnectConfig {
@@ -271,6 +279,7 @@ impl ConnectConfig {
             target: target.into(),
             listen,
             reconnect: ReconnectPolicy::default(),
+            ca_file: None,
         }
     }
 
@@ -286,6 +295,8 @@ pub struct ConnectSessionConfig {
     pub relay_url: String,
     pub token: Option<String>,
     pub reconnect: ReconnectPolicy,
+    /// Extra PEM CA to trust for a private/self-signed relay.
+    pub ca_file: Option<PathBuf>,
 }
 
 impl ConnectSessionConfig {
@@ -294,6 +305,7 @@ impl ConnectSessionConfig {
             relay_url: relay_url.into(),
             token: None,
             reconnect: ReconnectPolicy::default(),
+            ca_file: None,
         }
     }
 
@@ -358,6 +370,7 @@ impl ConnectSession {
         let task = tokio::spawn(proxy_session_loop(
             ws_url,
             cfg.token,
+            cfg.ca_file,
             cfg.reconnect,
             dial_rx,
             events,
@@ -413,6 +426,7 @@ impl ConnectSession {
 async fn proxy_session_loop(
     ws_url: String,
     token: Option<String>,
+    ca_file: Option<PathBuf>,
     policy: ReconnectPolicy,
     mut dial_rx: mpsc::Receiver<DialRequest>,
     events: mpsc::Sender<ClientEvent>,
@@ -431,6 +445,7 @@ async fn proxy_session_loop(
         let attempt_result = connect_session(
             &ws_url,
             token.as_deref(),
+            ca_file.as_deref(),
             &mut tunnels,
             &notice_seen,
             &events,
@@ -681,6 +696,7 @@ pub async fn run(
     run_loop(
         &ws_url,
         cfg.token.as_deref(),
+        cfg.ca_file.as_deref(),
         &cfg.reconnect,
         &mut tunnels,
         &mode,
@@ -725,6 +741,7 @@ pub async fn run_connect(
     run_loop(
         &ws_url,
         cfg.token.as_deref(),
+        cfg.ca_file.as_deref(),
         &cfg.reconnect,
         &mut tunnels,
         &mode,
@@ -765,6 +782,7 @@ enum AttemptError {
 async fn run_loop<S>(
     ws_url: &str,
     token: Option<&str>,
+    ca_file: Option<&Path>,
     policy: &ReconnectPolicy,
     tunnels: &mut [LocalTunnel],
     mode: &SessionMode,
@@ -782,8 +800,16 @@ where
         attempt += 1;
         let _ = events.send(ClientEvent::Connecting { attempt }).await;
 
-        let attempt_result =
-            connect_session(ws_url, token, tunnels, notice_seen, events, shutdown).await;
+        let attempt_result = connect_session(
+            ws_url,
+            token,
+            ca_file,
+            tunnels,
+            notice_seen,
+            events,
+            shutdown,
+        )
+        .await;
 
         match attempt_result {
             Ok(parts) => {
@@ -849,6 +875,7 @@ struct SessionParts {
 async fn connect_session<S>(
     ws_url: &str,
     token: Option<&str>,
+    ca_file: Option<&Path>,
     tunnels: &mut [LocalTunnel],
     notice_seen: &Arc<StdMutex<HashSet<String>>>,
     events: &mpsc::Sender<ClientEvent>,
@@ -874,7 +901,11 @@ where
     }
 
     // `disable_nagle = true`: tunnel traffic is small and latency-sensitive.
-    let connect = connect_async_with_config(request, None, true);
+    let connector = match tls_connector(ca_file) {
+        Ok(connector) => connector,
+        Err(err) => return Err(AttemptError::Fatal(err.to_string())),
+    };
+    let connect = connect_async_tls_with_config(request, None, true, connector);
     let (ws, _response) = tokio::select! {
         _ = &mut *shutdown => return Err(AttemptError::Shutdown),
         result = connect => match result {
@@ -987,6 +1018,29 @@ where
         control,
         closer,
     })
+}
+
+#[allow(deprecated)] // ring is the musl-friendly provider used by tokio-tungstenite.
+fn tls_connector(ca_file: Option<&Path>) -> anyhow::Result<Option<Connector>> {
+    let Some(ca_file) = ca_file else {
+        return Ok(None);
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let file = std::fs::File::open(ca_file)
+        .map_err(|err| anyhow::anyhow!("could not open CA file {}: {err}", ca_file.display()))?;
+    for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(file)) {
+        roots
+            .add(cert?)
+            .map_err(|err| anyhow::anyhow!("invalid CA certificate: {err}"))?;
+    }
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Some(Connector::Rustls(Arc::new(config))))
 }
 
 fn classify_connect_error(err: WsError) -> AttemptError {

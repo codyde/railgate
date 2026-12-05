@@ -184,6 +184,13 @@ These are read by `RelayConfig::from_env()` at startup. Boolean values accept
 | `RAILGATE_SELF_ADDR` | unset | This replica's base URL, used to exclude itself from a static peer list. Self responses are also recognized by a random instance id. |
 | `RAILGATE_METRICS_PUBLIC` | `false` | Set to `1`/`true` to serve `/_railgate/metrics` without a bearer token. |
 | `RAILGATE_ACCESS_LOG` | unset | Set to `json` to print one JSON access-log line per completed HTTP exchange to stdout. |
+| `RAILGATE_TLS_CERT` / `RAILGATE_TLS_KEY` | unset | PEM certificate chain and private key. Serving TLS implies HTTPS URLs and checks whether the cert covers `*.<BASE_DOMAIN>`. |
+| `RAILGATE_HTTP_REDIRECT_PORT` | unset | Extra plain-HTTP listener that answers 301 to the HTTPS port. Only active with TLS. |
+| `RAILGATE_ACME` | unset | `dns:<plugin>` to order/renew `<base>` + `*.<base>` via that DNS plugin (e.g. `dns:cloudflare`). Exclusive with static certs. |
+| `RAILGATE_ACME_EMAIL` | unset | ACME account contact. |
+| `RAILGATE_ACME_DIRECTORY` | Let's Encrypt production | ACME directory URL. Use `https://acme-staging-v02.api.letsencrypt.org/directory` while testing. |
+| `RAILGATE_ACME_PROPAGATION_TIMEOUT_SECS` | `120` | DNS TXT propagation budget; `0` skips the public-DNS poll (test/custom DNS only). |
+| `RAILGATE_ACME_CA_FILE` | unset | Extra CA PEM for the ACME directory (Pebble/private CA testing only). |
 | `BASE_DOMAIN` | `RAILWAY_PUBLIC_DOMAIN`, else `localhost:<PORT>` | Public host suffix for tunnel URLs, e.g. `tunnels.example.com`. A port is allowed for local use. |
 | `RAILWAY_PUBLIC_DOMAIN` | unset | Fallback for `BASE_DOMAIN`. Railway sets this automatically. |
 | `PROTOCOL` | `http`; `https` when `BASE_DOMAIN` or `RAILWAY_PUBLIC_DOMAIN` is set | Scheme used in advertised tunnel URLs. Only `http` and `https` are recognized; this does not enable TLS. |
@@ -244,6 +251,59 @@ narrows this list. `connect` traffic bypasses the HTTP request path (no body
 limits, no HTTP request timeout; the relay still applies a 10-second dial
 timeout). Keep the patterns narrow, do not enable it on a relay in open mode,
 and rotate tokens if they leak.
+
+## VPS + Cloudflare in 5 minutes
+
+A self-hosted relay can terminate TLS itself, including a wildcard certificate
+for `*.<BASE_DOMAIN>`. Wildcards require ACME **DNS-01**, which the relay
+answers through the same DNS plugin protocol as `railgate domain add`.
+
+1. Create a Cloudflare API token with **Zone → DNS → Edit** for the zone, and
+   install the plugin binary as `railgate-cloudflare` somewhere on `PATH` (or
+   in `$RAILGATE_PLUGIN_DIR`).
+2. Point a wildcard at the VPS (`*.tunnels.example.com` and the apex, or use
+   Cloudflare's proxy off / DNS-only), then start:
+
+```sh
+export PORT=443
+export BASE_DOMAIN=tunnels.example.com
+export PROTOCOL=https
+export RAILGATE_DATA_DIR=/var/lib/railgate
+export RAILGATE_ACME=dns:cloudflare
+export RAILGATE_ACME_EMAIL=you@example.com
+export CLOUDFLARE_API_TOKEN=...          # inherited by the plugin
+
+railgate serve
+```
+
+On first start the relay creates an ACME account, orders `tunnels.example.com`
+and `*.tunnels.example.com`, upserts `_acme-challenge.tunnels.example.com`
+TXT records via `railgate-cloudflare`, waits for DNS propagation, finalizes,
+writes `cert.pem`/`key.pem` under `$RAILGATE_DATA_DIR/acme`, deletes the TXT
+records, and starts serving HTTPS (ALPN `http/1.1`). Certificates renew
+automatically every 12 h check when under 30 days remain; the TLS config is
+hot-swapped without dropping connections.
+
+Test against staging first:
+
+```sh
+export RAILGATE_ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory
+```
+
+Static certificates work too:
+
+```sh
+export RAILGATE_TLS_CERT=/etc/railgate/fullchain.pem
+export RAILGATE_TLS_KEY=/etc/railgate/privkey.pem
+export RAILGATE_HTTP_REDIRECT_PORT=80   # optional 301 listener
+```
+
+Certificate files are re-read when their mtime changes (checked every 5 s).
+Clients that need to trust a private/self-signed CA can set
+`RAILGATE_CA_FILE=/path/to/ca.pem` for `railgate http`/`tcp`/`connect`.
+
+Note: peer-to-peer replica traffic remains plain `http://`; terminate TLS at
+the relay's public listener or use a private network.
 
 ## Running multiple replicas
 

@@ -330,6 +330,7 @@ async fn real_client_http_websocket_and_request_logs() {
         token: None,
         tunnels: vec![LocalTunnel::http("web", local_addr.to_string()).with_name("e2e-http")],
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
 
     let tunnels = wait_registered(&mut client.events).await;
@@ -391,6 +392,7 @@ async fn real_client_tcp_tunnel_streams_fifty_mib() {
         token: None,
         tunnels: vec![LocalTunnel::tcp("tcp", echo_addr.to_string()).with_name("e2e-tcp")],
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
 
     let tunnels = wait_registered(&mut client.events).await;
@@ -479,6 +481,7 @@ async fn real_client_tcp_tunnel_streams_fifty_mib() {
         token: None,
         tunnels: vec![replacement],
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
     let tunnels = wait_registered(&mut client.events).await;
     let expected_addr = format!("127.0.0.1:{port}");
@@ -503,6 +506,7 @@ async fn real_client_path_mode_streams_one_mib_html() {
         token: None,
         tunnels: vec![LocalTunnel::http("web", local_addr.to_string()).with_name("e2e-path")],
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
     let tunnels = wait_registered(&mut client.events).await;
     assert_eq!(tunnels[0].name, "e2e-path");
@@ -547,6 +551,7 @@ async fn real_client_connect_allowed_denied_and_disabled() {
         target: allowed_addr.to_string(),
         listen: "127.0.0.1:0".parse().unwrap(),
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
     let listen = wait_listening(&mut allowed.events).await;
     let mut socket = TcpStream::connect(listen).await.unwrap();
@@ -563,6 +568,7 @@ async fn real_client_connect_allowed_denied_and_disabled() {
         target: denied_addr.to_string(),
         listen: "127.0.0.1:0".parse().unwrap(),
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
     let listen = wait_listening(&mut denied.events).await;
     let mut socket = TcpStream::connect(listen).await.unwrap();
@@ -581,6 +587,7 @@ async fn real_client_connect_allowed_denied_and_disabled() {
         target: allowed_addr.to_string(),
         listen: "127.0.0.1:0".parse().unwrap(),
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
     let listen = wait_listening(&mut disabled.events).await;
     let mut socket = TcpStream::connect(listen).await.unwrap();
@@ -611,6 +618,7 @@ async fn real_client_reconnects_with_the_same_name_after_relay_restart() {
         token: None,
         tunnels: vec![LocalTunnel::http("web", local_addr.to_string()).with_name("e2e-restart")],
         reconnect: fast_reconnect(),
+        ca_file: None,
     });
 
     let tunnels = wait_registered(&mut client.events).await;
