@@ -163,6 +163,7 @@ async fn serve_connection(state: SharedState, stream: tokio::net::TcpStream, pee
         async move { Ok::<_, Infallible>(route(state, req, peer).await) }
     });
     let connection = hyper::server::conn::http1::Builder::new()
+        .max_buf_size(crate::HTTP_MAX_BUF_SIZE)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
     if let Err(err) = connection.await {
@@ -367,6 +368,7 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
                     "{}://{}.{}",
                     state.cfg.protocol, tunnel.name, state.cfg.base_domain
                 ),
+                tcp_addr: tunnel.tcp_addr.clone(),
                 client_ip: tunnel.client_ip.clone(),
                 opened_at: tunnel.created_at,
                 request_count: tunnel.request_count.load(Ordering::Relaxed),

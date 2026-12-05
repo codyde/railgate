@@ -25,6 +25,11 @@ mod state;
 mod tcp;
 mod v2;
 
+/// Per-connection hyper HTTP/1.1 read/write buffer cap. Hyper defaults to
+/// ~417 KiB per direction; with one connection per direction per tunnel this
+/// dominates relay memory for many concurrent slow downloads.
+pub(crate) const HTTP_MAX_BUF_SIZE: usize = 16 * 1024;
+
 /// Value of the `Server` header on relay-generated responses.
 pub(crate) const SERVER_HEADER: &str = concat!("railgate/", env!("CARGO_PKG_VERSION"));
 

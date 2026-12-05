@@ -435,6 +435,7 @@ async fn real_client_tcp_tunnel_streams_fifty_mib() {
         .find(|entry| entry["subdomain"] == "e2e-tcp")
         .expect("tcp tunnel in dashboard");
     assert_eq!(entry["kind"], "tcp");
+    assert_eq!(entry["tcpAddr"], tcp_addr);
     assert!(entry["requestCount"].as_u64().unwrap() >= 1);
 
     let port: u16 = tcp_addr.rsplit(':').next().unwrap().parse().unwrap();

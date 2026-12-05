@@ -28,11 +28,11 @@ pub struct RelayConfig {
     pub trusted_proxy: bool,
     /// True when `<name>.<base_domain>` is covered by the TLS certificate.
     pub wildcard_tls: bool,
-    /// Reserved for the TCP-tunnel assignment.
+    /// `RAILGATE_TCP_PORTS`: port range for TCP tunnels (`20000-20100`); unset disables them.
     pub tcp_ports: Option<String>,
-    /// Public host for TCP addresses (reserved).
+    /// `RAILGATE_TCP_HOST`: public host advertised in TCP tunnel addresses.
     pub tcp_host: Option<String>,
-    /// Comma-separated `host:port` globs for `connect` (reserved).
+    /// `RAILGATE_CONNECT_ALLOW`: `host:port` globs `connect` may dial; empty disables it.
     pub connect_allow: Vec<String>,
     /// Reported in `RelayInfo.version`.
     pub version: String,

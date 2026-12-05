@@ -728,6 +728,7 @@ async fn register(
         v2: Some(conn.clone()),
         session: Weak::new(),
         client_ip,
+        tcp_addr: None,
         pool: Arc::new(Pool::new()),
         record_id,
         created_at,

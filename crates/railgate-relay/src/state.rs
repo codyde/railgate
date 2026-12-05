@@ -44,6 +44,8 @@ pub(crate) struct Tunnel {
     pub(crate) v2: Option<Arc<crate::v2::V2Conn>>,
     pub(crate) session: Weak<Session>,
     pub(crate) client_ip: Option<String>,
+    /// Public `host:port` for TCP tunnels.
+    pub(crate) tcp_addr: Option<String>,
     pub(crate) pool: Arc<Pool>,
     pub(crate) record_id: i64,
     pub(crate) created_at: i64,
