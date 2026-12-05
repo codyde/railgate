@@ -1,0 +1,18 @@
+[package]
+name = "railgate-proto"
+description = "railgate v3 wire protocol: WebSocket byte stream, yamux multiplexing, framed control messages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-tungstenite.workspace = true
+yamux.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

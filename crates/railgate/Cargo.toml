@@ -1,0 +1,12 @@
+[package]
+name = "railgate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "railgate"
+path = "src/main.rs"
+
+[dependencies]
+railgate-proto.workspace = true

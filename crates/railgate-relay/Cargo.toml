@@ -1,0 +1,8 @@
+[package]
+name = "railgate-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+railgate-proto.workspace = true

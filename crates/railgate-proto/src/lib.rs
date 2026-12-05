@@ -1,0 +1,211 @@
+//! railgate v3 wire protocol.
+//!
+//! A tunnel session is a single WebSocket (binary messages only) whose bytes
+//! form one ordered byte stream. yamux runs over that stream, giving every
+//! proxied connection its own multiplexed stream with per-stream flow control,
+//! so a slow consumer only stalls its own stream and memory stays bounded.
+//!
+//! Every yamux stream begins with one length-prefixed JSON [`StreamOpen`]
+//! frame describing what the stream carries; after that it is raw bytes
+//! (HTTP/1.1 for `Http`, opaque bytes for `Tcp`/`Connect`). The `Control`
+//! stream carries length-prefixed [`ClientControl`] / [`RelayControl`] frames
+//! for the life of the session.
+//!
+//! Stream direction:
+//! - client → relay: `Control` (exactly one, opened first), `Connect`
+//! - relay → client: `Http`, `Tcp`
+
+pub mod frame;
+pub mod mux;
+pub mod ws;
+
+use serde::{Deserialize, Serialize};
+
+pub use frame::{read_frame, write_frame, FrameError, MAX_FRAME_LEN};
+pub use mux::{Mux, MuxConfig, MuxIncoming, MuxStream, Side};
+pub use ws::WsByteStream;
+
+/// Version spoken over [`V3_CONNECT_PATH`]. The legacy JSON protocol (v2) is
+/// still served at [`V2_CONNECT_PATH`] for older npm clients.
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// WebSocket path for v3 sessions.
+pub const V3_CONNECT_PATH: &str = "/_railgate/v3/connect";
+/// WebSocket path for the legacy v2 JSON + binary-frame protocol.
+pub const V2_CONNECT_PATH: &str = "/_tunnel/connect";
+/// Unauthenticated-looking but token-checked relay identity endpoint.
+pub const WHOAMI_PATH: &str = "/_railgate/whoami";
+/// JSON API backing the relay dashboard.
+pub const TUNNELS_API_PATH: &str = "/_railgate/api/tunnels";
+/// Reserved subdomain that always serves the dashboard.
+pub const DASHBOARD_SUBDOMAIN: &str = "dashboard";
+
+/// First frame on every yamux stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum StreamOpen {
+    /// client → relay. The session's control channel; opened once, first.
+    Control,
+    /// relay → client. Followed by HTTP/1.1 bytes the client pipes verbatim
+    /// to the tunnel's local target. The relay may send several keep-alive
+    /// requests over one stream.
+    Http {
+        /// Client-side tunnel id (see [`TunnelSpec::id`]).
+        tunnel: String,
+        /// Original visitor address, if known.
+        peer: Option<String>,
+    },
+    /// relay → client. Raw TCP bytes for a TCP tunnel.
+    Tcp { tunnel: String, peer: Option<String> },
+    /// client → relay. Ask the relay to dial `target` ("host:port") from its
+    /// network (e.g. a Railway private-network service). The relay answers
+    /// with one [`ConnectReply`] frame, then the stream carries raw bytes.
+    Connect { target: String },
+}
+
+/// Relay's answer to [`StreamOpen::Connect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectReply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What a client asks the relay to expose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelSpec {
+    /// Client-chosen key for this tunnel within the session (e.g. "web").
+    /// Echoed back in [`StreamOpen`] so the client knows which local target
+    /// a stream belongs to.
+    pub id: String,
+    pub kind: TunnelKind,
+    /// Requested public name (subdomain for HTTP). Random when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Evict a live tunnel currently holding `name`.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum TunnelKind {
+    Http {
+        /// Host header the relay sets on forwarded requests (e.g.
+        /// "localhost:3000") so dev servers with host checks accept them.
+        /// The original host is preserved in X-Forwarded-Host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_header: Option<String>,
+    },
+    Tcp {
+        /// Preferred public port on the relay. Any free port when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_port: Option<u16>,
+    },
+}
+
+/// client → relay, on the control stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ClientControl {
+    /// Must be the first control frame.
+    Register {
+        protocol_version: u32,
+        /// Client software version, for diagnostics.
+        client_version: String,
+        tunnels: Vec<TunnelSpec>,
+    },
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
+}
+
+/// relay → client, on the control stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum RelayControl {
+    Registered {
+        relay: RelayInfo,
+        tunnels: Vec<RegisteredTunnel>,
+    },
+    /// Fatal for the tunnel named by `tunnel_id` (or the session if absent).
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tunnel_id: Option<String>,
+    },
+    /// Non-fatal advisory; shown once per `code`.
+    Notice {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// One completed HTTP exchange, emitted by the relay (which sees the
+    /// parsed request) so the client can print a request log without parsing.
+    RequestLog(RequestLog),
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelayInfo {
+    pub version: String,
+    pub base_domain: String,
+    pub protocol: String,
+    /// True when `<name>.<base_domain>` is covered by the relay's TLS
+    /// certificate. When false, clients should prefer the path URL.
+    pub wildcard_tls: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredTunnel {
+    pub id: String,
+    pub name: String,
+    /// "http" or "tcp".
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_url: Option<String>,
+    /// "host:port" for TCP tunnels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_addr: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestLog {
+    pub tunnel: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub duration_ms: f64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_open_wire_shape() {
+        let s = serde_json::to_string(&StreamOpen::Http {
+            tunnel: "web".into(),
+            peer: Some("1.2.3.4".into()),
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"type":"http","tunnel":"web","peer":"1.2.3.4"}"#);
+        let c: StreamOpen = serde_json::from_str(r#"{"type":"control"}"#).unwrap();
+        assert_eq!(c, StreamOpen::Control);
+    }
+
+    #[test]
+    fn tunnel_spec_defaults() {
+        let t: TunnelSpec =
+            serde_json::from_str(r#"{"id":"db","kind":{"type":"tcp"}}"#).unwrap();
+        assert_eq!(t.kind, TunnelKind::Tcp { remote_port: None });
+        assert!(!t.force);
+        assert!(t.name.is_none());
+    }
+}
