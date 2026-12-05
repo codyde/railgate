@@ -3,6 +3,7 @@
 import { program } from "commander";
 import { WebSocket } from "ws";
 import http from "http";
+import type { Readable } from "node:stream";
 import {
   CONTROL_PATH,
   PROTOCOL_VERSION,
@@ -16,6 +17,9 @@ import {
   encodeBinaryFrame,
   decodeBinaryFrame,
   streamBodyFrames,
+  underlyingSocket,
+  pauseReadable,
+  resumeReadable,
   stripHopByHopHeaders,
   sanitizeCloseCode,
   type ServerMessage,
@@ -269,11 +273,33 @@ async function startTunnel(
         const { opcode, id, payload } = decodeBinaryFrame(data as Buffer);
         if (opcode === FRAME_REQUEST_BODY) {
           const ob = outboundRequests.get(id);
-          if (ob && !ob.req.destroyed) ob.req.write(payload);
+          if (ob && !ob.req.destroyed) {
+            // Request-body backpressure: a false return means the local app is
+            // not consuming fast enough. Tell the relay to stop reading the
+            // visitor's upload until this request drains.
+            if (!ob.req.write(payload) && !ob.flowPaused) {
+              ob.flowPaused = true;
+              if (ws.readyState === WS_READY_OPEN) {
+                ws.send(serializeMessage({ type: "flow-pause", id }));
+              }
+              const onDrain = () => {
+                ob.flowDrainListener = undefined;
+                ob.flowPaused = false;
+                if (ws.readyState === WS_READY_OPEN) {
+                  ws.send(serializeMessage({ type: "flow-resume", id }));
+                }
+              };
+              ob.flowDrainListener = onDrain;
+              ob.req.once("drain", onDrain);
+            }
+          }
         } else if (opcode === FRAME_WS_TEXT || opcode === FRAME_WS_BINARY) {
           const localWs = localWsConnections.get(id);
           if (localWs && localWs.readyState === WS_READY_OPEN) {
             localWs.send(payload, { binary: opcode === FRAME_WS_BINARY });
+            // Bound memory: if the control socket is backed up, stop reading
+            // this local app socket until it drains.
+            pauseLocalWsIfBackedUp(ws, localWs);
           }
         }
         return;
@@ -374,7 +400,7 @@ async function startTunnel(
         case "request-abort": {
           const ob = outboundRequests.get(msg.id);
           if (ob) {
-            ob.req.destroy();
+            cleanupOutbound(ob);
             outboundRequests.delete(msg.id);
           }
           break;
@@ -383,6 +409,20 @@ async function startTunnel(
         case "ping":
           ws.send(serializeMessage({ type: "pong" }));
           break;
+
+        // Response-body backpressure: the relay's visitor is reading slowly.
+        // Pause the local app's response stream until the visitor drains.
+        case "flow-pause": {
+          const ob = outboundRequests.get(msg.id);
+          if (ob?.source) pauseReadable(ob.source);
+          break;
+        }
+
+        case "flow-resume": {
+          const ob = outboundRequests.get(msg.id);
+          if (ob?.source) resumeReadable(ob.source);
+          break;
+        }
 
         case "ws-open":
           handleWsOpen(ws, msg.id, msg.path, msg.headers, localPort, localWsConnections);
@@ -440,9 +480,7 @@ async function startTunnel(
       }
       localWsConnections.clear();
       // Abandon any in-flight outbound requests for this connection.
-      for (const [, ob] of outboundRequests) {
-        if (!ob.req.destroyed) ob.req.destroy();
-      }
+      for (const [, ob] of outboundRequests) cleanupOutbound(ob);
       outboundRequests.clear();
 
       if (shuttingDown) return;
@@ -488,6 +526,54 @@ async function startTunnel(
 interface OutboundRequest {
   req: http.ClientRequest;
   start: number;
+  /** The local app's response stream, once the response head arrives. Paused
+   * when the relay's visitor is reading slowly (flow-pause). */
+  source?: Readable;
+  /** True between sending flow-pause and sending the matching flow-resume. */
+  flowPaused: boolean;
+  /** Attached to `req` while waiting for the local app to drain. */
+  flowDrainListener?: () => void;
+}
+
+/** Pause local WebSocket sockets once the shared control socket has this much
+ * queued data, so a slow relay cannot grow our send queue without bound. */
+const WS_PROXY_HIGH_WATER_MARK = 1024 * 1024;
+const PAUSED_LOCAL_WS = new WeakMap<WebSocket, Set<NodeJS.ReadWriteStream>>();
+
+function pauseLocalWsIfBackedUp(
+  controlWs: WebSocket,
+  localWs: WebSocket
+): void {
+  if (controlWs.bufferedAmount <= WS_PROXY_HIGH_WATER_MARK) return;
+  const localSocket = underlyingSocket(localWs);
+  if (!localSocket || localSocket.destroyed) return;
+
+  let paused = PAUSED_LOCAL_WS.get(controlWs);
+  if (!paused) {
+    paused = new Set();
+    PAUSED_LOCAL_WS.set(controlWs, paused);
+    const controlSocket = underlyingSocket(controlWs);
+    if (controlSocket) {
+      controlSocket.on("drain", () => {
+        for (const socket of paused!) socket.resume();
+        paused!.clear();
+      });
+    }
+  }
+  if (!paused.has(localSocket)) {
+    paused.add(localSocket);
+    localSocket.pause();
+  }
+}
+
+/** Remove a pending flow-control 'drain' listener before destroying a request. */
+function cleanupOutbound(ob: OutboundRequest): void {
+  if (ob.flowDrainListener) {
+    ob.req.removeListener("drain", ob.flowDrainListener);
+    ob.flowDrainListener = undefined;
+  }
+  ob.flowPaused = false;
+  if (!ob.req.destroyed) ob.req.destroy();
 }
 
 /** Track whether we've already warned about ECONNREFUSED to avoid log spam */
@@ -547,6 +633,9 @@ function handleRequestHead(
         `  ${timestamp()}  ${statusTag(status)} ${method} ${path}  \x1b[2m${formatDuration(performance.now() - start)}\x1b[0m`
       );
 
+      const entry = outbound.get(requestId);
+      if (entry) entry.source = res;
+
       if (ws.readyState === WS_READY_OPEN) {
         ws.send(
           serializeMessage({
@@ -575,6 +664,11 @@ function handleRequestHead(
   );
 
   req.on("error", (err) => {
+    const ob = outbound.get(requestId);
+    if (ob?.flowDrainListener) {
+      req.removeListener("drain", ob.flowDrainListener);
+      ob.flowDrainListener = undefined;
+    }
     outbound.delete(requestId);
     const isConnRefused = (err as NodeJS.ErrnoException).code === "ECONNREFUSED";
     if (isConnRefused) {
@@ -602,7 +696,7 @@ function handleRequestHead(
     }
   });
 
-  outbound.set(requestId, { req, start });
+  outbound.set(requestId, { req, start, flowPaused: false });
 }
 
 // ── Forward WebSocket connection to local service ──
