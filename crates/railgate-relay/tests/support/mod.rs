@@ -87,6 +87,16 @@ impl TestRelay {
         configure: impl FnOnce(&mut RelayConfig),
     ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        Self::start_bound(listener, token, configure).await
+    }
+
+    /// Start on an already-bound listener (needed when peers must be told each
+    /// other's final ports before any relay starts accepting).
+    pub async fn start_bound(
+        listener: TcpListener,
+        token: Option<&str>,
+        configure: impl FnOnce(&mut RelayConfig),
+    ) -> Self {
         let port = listener.local_addr().unwrap().port();
         let mut cfg = RelayConfig {
             base_domain: format!("localhost:{port}"),
