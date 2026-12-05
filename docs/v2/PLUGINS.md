@@ -32,20 +32,27 @@ a broken plugin is listed with an error instead of aborting the list.
 `railgate plugin install` copies a built plugin into the user plugin directory:
 
 ```sh
+railgate plugin install cloudflare       # first-party, from the current release
+railgate plugin install railway --version 0.7.0-alpha.2
 railgate plugin install target/release/railgate-cloudflare
 railgate plugin install https://example.com/downloads/railgate-namecheap \
   --sha256 <64-hex-digest>
 ```
 
-The source may be a local executable or an `http(s)` URL. Its file name must
-match `railgate-<name>` or a versioned release asset
-`railgate-<name>-<semver>[.js]` (for example
-`railgate-railway-0.7.0-alpha.2.js`); the CLI refuses anything else and strips
-the version/extension for the installed `railgate-<name>`. Local files are
-copied, downloads are fetched (optionally verified with `--sha256`), the file
-is written with mode `0755`, and the CLI runs an `initialize` handshake with a
-five-second timeout. A plugin that fails the handshake is removed and the
-command exits non-zero. Successful installs are recorded in
+A bare first-party name (`cloudflare`, `namecheap`, `railway`) installs that
+component from the release matching the running CLI (or `--version`), using the
+release `manifest.json` checksums. This is the **upgradable** install form: it
+records `source: "release"`. Anything else is a local executable path or
+`http(s)` URL; its file name must match `railgate-<name>` or a versioned release
+asset `railgate-<name>-<semver>[.js]` (for example
+`railgate-railway-0.7.0-alpha.2.js`), and it records `path:`/`url:` source, so
+`railgate upgrade` leaves it alone. Local files are copied, downloads are
+fetched (optionally verified with `--sha256`), the file is written with mode
+`0755`, and the CLI runs an `initialize` handshake with a five-second timeout.
+A plugin that fails the handshake is removed and the command exits non-zero.
+`setup --provider <first-party>` and `domain add --dns <first-party>` offer to
+install a missing plugin from the current release. Successful installs are
+recorded in
 `~/.config/railgate/plugins/installed.json` for `railgate upgrade`:
 
 ```json

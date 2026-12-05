@@ -315,9 +315,13 @@ pull` and systemd steps. Relay upgrades ask for confirmation unless `--yes`.
 Interactive commands also show a cached, non-blocking update notice (disable
 with `RAILGATE_NO_UPDATE_CHECK=1`).
 
-`railgate plugin install` accepts local executables, URLs and versioned release
-asset names such as `railgate-railway-0.7.0-alpha.2.js`; it installs them as
-`railgate-<name>` and records the version/source/hash for `upgrade`.
+`railgate plugin install cloudflare|namecheap|railway` downloads the plugin
+from the release matching the running CLI (or `--version`) and records it as
+`source: "release"`, which `railgate upgrade` replaces. `plugin install` also
+accepts local executables, URLs and versioned release asset names such as
+`railgate-railway-0.7.0-alpha.2.js`; those record `path:`/`url:` and are left
+alone by upgrade. `setup --provider` and `domain add --dns` offer to install a
+missing first-party plugin.
 
 ## Use the relay as a forward proxy
 
