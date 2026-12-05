@@ -286,6 +286,7 @@ async fn open_provider(
             relay.name
         );
     };
+    crate::plugin_cmd::ensure_plugin_installed(&provider, style).await?;
     let (process, info) = spawn_initialized(&provider, style).await?;
     let result = async {
         require_capability(&info, Capability::Domains, "domains/*")?;
@@ -360,6 +361,7 @@ async fn apply_records(
     domain: &NormalizedDomain,
     records: &[DnsRecord],
 ) -> Result<bool> {
+    crate::plugin_cmd::ensure_plugin_installed(plugin, style).await?;
     let (process, info) = spawn_initialized(plugin, style).await?;
     let result = async {
         require_capability(&info, Capability::Dns, "dns/*")?;

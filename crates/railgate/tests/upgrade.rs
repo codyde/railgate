@@ -40,28 +40,25 @@ fn script(body: &str) -> Vec<u8> {
     format!("#!/bin/sh\n{body}\n").into_bytes()
 }
 
+fn plugin_stub(name: &str, version: &str) -> Vec<u8> {
+    script(&format!(
+        "read -r line\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"name\":\"{name}\",\"version\":\"{version}\",\"display_name\":\"{name}\",\"capabilities\":[\"dns\"],\"uri_schemes\":[]}}}}\n'"
+    ))
+}
+
 fn archive(version: &str, plugins: bool) -> Vec<u8> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
     let files: Vec<(&str, Vec<u8>)> = if plugins {
         vec![
             ("railgate", script(&format!("echo \"stub {version}\""))),
-            (
-                "railgate-cloudflare",
-                script("echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'"),
-            ),
+            ("railgate-cloudflare", plugin_stub("cloudflare", version)),
         ]
     } else {
         vec![
             ("railgate", script(&format!("echo \"stub {version}\""))),
-            (
-                "railgate-cloudflare",
-                script("echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'"),
-            ),
-            (
-                "railgate-namecheap",
-                script("echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'"),
-            ),
+            ("railgate-cloudflare", plugin_stub("cloudflare", version)),
+            ("railgate-namecheap", plugin_stub("namecheap", version)),
         ]
     };
     for (name, bytes) in files {
@@ -95,7 +92,7 @@ impl FakeReleaseServer {
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
         let archive = archive("9.9.9", true);
-        let railway = script("#!/usr/bin/env node\nconsole.log('railway stub')");
+        let railway = plugin_stub("railway", "9.9.9");
         let archive_sha = manifest_sha_override.unwrap_or_else(|| sha256(&archive));
         let manifest = serde_json::json!({
             "version": "9.9.9",
@@ -293,6 +290,34 @@ async fn plugin_manifest_drives_release_plugin_upgrade() {
             .len()
             > 0
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_install_by_name_uses_the_release_and_records_release_source() {
+    let server = FakeReleaseServer::start(None, "0.1.0").await;
+    let (dir, xdg) = temp_env();
+    let plugin_dir = xdg.join("railgate/plugins");
+    for name in ["cloudflare", "railway"] {
+        railgate()
+            .env(
+                "RAILGATE_RELEASES_URL",
+                format!("{}/releases", server.base()),
+            )
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env_remove("RAILGATE_PLUGIN_DIR")
+            .args(["plugin", "install", name, "--version", "9.9.9"])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(format!("installed {name}")));
+        assert!(plugin_dir.join(format!("railgate-{name}")).is_file());
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(plugin_dir.join("installed.json")).unwrap()).unwrap();
+    for plugin in manifest["plugins"].as_array().unwrap() {
+        assert_eq!(plugin["source"], "release");
+        assert_eq!(plugin["version"], "9.9.9");
+    }
+    drop(dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

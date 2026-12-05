@@ -297,7 +297,8 @@ enum PluginCommand {
     List,
     /// Print the plugin search path
     Path,
-    /// Install a plugin from a local executable or an http(s) URL
+    /// Install a plugin from a release name, local executable, or http(s) URL
+    #[command(disable_version_flag = true)]
     Install {
         /// Path to a `railgate-<name>` executable, or an http(s) URL
         #[arg(value_name = "PATH_OR_URL")]
@@ -305,6 +306,9 @@ enum PluginCommand {
         /// Verify a downloaded file against this SHA-256 (64 hex chars)
         #[arg(long, value_name = "HEX")]
         sha256: Option<String>,
+        /// Release version to install (first-party names only)
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
     },
 }
 
@@ -691,9 +695,11 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             match command {
                 PluginCommand::List => plugin_cmd::list(style).await?,
                 PluginCommand::Path => plugin_cmd::path(style)?,
-                PluginCommand::Install { source, sha256 } => {
-                    plugin_cmd::install(style, source, sha256).await?
-                }
+                PluginCommand::Install {
+                    source,
+                    sha256,
+                    version,
+                } => plugin_cmd::install(style, source, sha256, version).await?,
             }
             Ok(0)
         }

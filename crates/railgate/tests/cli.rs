@@ -71,7 +71,10 @@ fn version_comes_from_the_crate() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("railgate 0.7.0-alpha.1"));
+        .stdout(predicate::str::contains(format!(
+            "railgate {}",
+            env!("CARGO_PKG_VERSION")
+        )));
 }
 
 #[test]

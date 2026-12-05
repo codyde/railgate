@@ -133,6 +133,7 @@ async fn run_provider(name: &str, provider: &str, style: Style) -> Result<()> {
         ),
     );
 
+    crate::plugin_cmd::ensure_plugin_installed(provider, style).await?;
     let (process, info) = spawn_initialized(provider, style).await?;
     let result = async {
         require_capability(&info, Capability::Deploy, "deploy/apply")?;

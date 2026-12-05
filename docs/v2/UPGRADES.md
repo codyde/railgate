@@ -55,8 +55,10 @@ No component flags = all three steps in order: CLI → plugins → relays.
    the right command (`npm i -g railgate@<v>` / `cargo install …`).
 3. **Plugins**: for each plugin recorded in `~/.config/railgate/plugins/installed.json`
    (written by `plugin install` and by upgrade: name, version, source, sha256),
-   replace it from the same release if it came from a release. Plugins installed
-   from an arbitrary path/URL are left alone and listed.
+   replace it from the same release if it came from a release. Install
+   first-party plugins with `railgate plugin install <name>` (or accept the
+   install offer from `setup`/`domain add`) so they record `source: "release"`;
+   path/URL installs are left alone and listed.
 4. **Relays**: for each configured relay, read `whoami.version`. If older than
    the target: provider-managed relays → plugin `deploy/upgrade` with
    `{provider_ref, version, image}`; self-hosted → print the `docker pull` /

@@ -194,6 +194,56 @@ async fn fetch_manifest(release: &Release) -> Result<Manifest> {
         .context("invalid manifest.json")
 }
 
+/// Resolve a release manifest for the running version (or an explicit
+/// version) — used by `plugin install <first-party-name>`.
+pub(crate) async fn release_manifest_for(pinned: Option<&str>) -> Result<(Version, Manifest)> {
+    let target = match pinned {
+        Some(raw) => parse_version(raw)?,
+        None => current_version()?,
+    };
+    let releases = fetch_releases().await?;
+    let (_, release) = choose_release(&releases, &target, true, Some(&target))?;
+    let manifest = fetch_manifest(&release).await?;
+    let manifest_version = parse_version(&manifest.version)?;
+    Ok((manifest_version, manifest))
+}
+
+/// Download one first-party plugin's bytes from a release and verify the
+/// manifest checksums. Returns `(release_version, bytes, sha256)`.
+pub(crate) async fn release_plugin_bytes(
+    name: &str,
+    pinned: Option<&str>,
+) -> Result<(Version, Vec<u8>, String)> {
+    let (version, manifest) = release_manifest_for(pinned).await?;
+    if name == "railway" {
+        let asset = manifest
+            .assets
+            .get("railway-plugin")
+            .ok_or_else(|| anyhow::anyhow!("manifest has no railway-plugin asset"))?;
+        let bytes = download_verified(asset).await?;
+        let sha = sha256_hex(&bytes);
+        return Ok((version, bytes, sha));
+    }
+    let platform =
+        platform_target().ok_or_else(|| anyhow::anyhow!("no release asset for this platform"))?;
+    let asset = manifest
+        .assets
+        .get(platform)
+        .ok_or_else(|| anyhow::anyhow!("manifest has no asset for {platform}"))?;
+    let archive = download_verified(asset).await?;
+    let temp = tempfile::Builder::new()
+        .prefix("railgate-plugin-release-")
+        .tempdir()
+        .context("could not create plugin download directory")?;
+    extract_archive(&archive, &asset.url, temp.path())?;
+    let file_name = format!("railgate-{name}");
+    let path = find_file(temp.path(), &file_name)
+        .ok_or_else(|| anyhow::anyhow!("release archive has no {file_name}"))?;
+    let bytes = std::fs::read(path)?;
+    let sha = sha256_hex(&bytes);
+    Ok((version, bytes, sha))
+}
+
 async fn download_verified(asset: &ManifestAsset) -> Result<Vec<u8>> {
     let response = authorized(client()?.get(&asset.url))
         .send()

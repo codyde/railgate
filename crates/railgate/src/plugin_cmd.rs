@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use railgate_plugin::host::{list_plugins, plugins_dir, NoopUi, PluginProcess};
+use railgate_plugin::host::{find_plugin, list_plugins, plugins_dir, NoopUi, PluginProcess};
 use railgate_plugin::types::{Capability, InitializeResult};
 use sha2::{Digest, Sha256};
 
@@ -65,14 +65,37 @@ pub fn path(style: Style) -> Result<()> {
     Ok(())
 }
 
-/// Install a plugin from a local `railgate-<name>` executable or an
-/// http(s) URL. The file is copied to the user plugin directory and must pass
-/// an `initialize` handshake (5s timeout) before it is kept.
-pub async fn install(style: Style, source: String, sha256: Option<String>) -> Result<()> {
+/// First-party plugins that can be installed from a railgate release.
+pub fn is_first_party(name: &str) -> bool {
+    matches!(name, "cloudflare" | "namecheap" | "railway")
+}
+
+/// Install a plugin. A bare first-party name (`cloudflare`, `namecheap`,
+/// `railway`) installs that component from the release matching the running
+/// CLI; anything else is treated as a local executable path or http(s) URL.
+pub async fn install(
+    style: Style,
+    source: String,
+    sha256: Option<String>,
+    version: Option<String>,
+) -> Result<()> {
     let source = source.trim().to_owned();
     if source.is_empty() {
-        bail!("expected a path to a `railgate-<name>` executable or an http(s) URL");
+        bail!("expected a plugin name, a `railgate-<name>` executable, or an http(s) URL");
     }
+
+    if is_first_party(&source) && !source.contains(['/', '\\']) && !is_http_url(&source) {
+        if sha256.is_some() {
+            bail!(
+                "--sha256 applies to path/URL installs; release assets use manifest.json checksums"
+            );
+        }
+        return install_release_named(style, &source, version.as_deref()).await;
+    }
+    if version.is_some() {
+        bail!("--version applies to first-party release installs (cloudflare, namecheap, railway)");
+    }
+
     let name = plugin_name_from_source(&source)?;
     let expected_hash = sha256.as_deref().map(parse_sha256).transpose()?;
 
@@ -100,6 +123,59 @@ pub async fn install(style: Style, source: String, sha256: Option<String>) -> Re
         }
     }
 
+    install_verified(style, &name, bytes, source_record, installed_sha256, None).await
+}
+
+/// Install a first-party plugin from a release manifest.
+pub async fn install_release_named(style: Style, name: &str, version: Option<&str>) -> Result<()> {
+    if !is_first_party(name) {
+        bail!("{name:?} is not a first-party plugin (cloudflare, namecheap, railway)");
+    }
+    let (release_version, bytes, sha256) =
+        crate::upgrade::release_plugin_bytes(name, version).await?;
+    install_verified(
+        style,
+        name,
+        bytes,
+        plugin_manifest::SOURCE_RELEASE.to_owned(),
+        sha256,
+        Some(release_version.to_string()),
+    )
+    .await
+}
+
+/// Offer to install a missing first-party plugin before a command that needs
+/// it (`setup --provider`, `domain add --dns`).
+pub async fn ensure_plugin_installed(name: &str, style: Style) -> Result<()> {
+    if find_plugin(name).is_some() {
+        return Ok(());
+    }
+    if !is_first_party(name) {
+        bail!("{}", crate::pluginutil::missing_plugin_message(name));
+    }
+    if !crate::ui::stdout_is_tty() || !crate::ui::stderr_is_tty() {
+        bail!("{}", crate::pluginutil::missing_plugin_message(name));
+    }
+    let confirmed = cliclack::confirm(format!(
+        "Plugin railgate-{name} is not installed. Install it from the current railgate release?"
+    ))
+    .initial_value(true)
+    .interact()
+    .context("cancelled")?;
+    if !confirmed {
+        bail!("plugin railgate-{name} is not installed");
+    }
+    install_release_named(style, name, None).await
+}
+
+async fn install_verified(
+    style: Style,
+    name: &str,
+    bytes: Vec<u8>,
+    source_record: String,
+    sha256: String,
+    record_version: Option<String>,
+) -> Result<()> {
     let dir = plugins_dir().ok_or_else(|| {
         anyhow::anyhow!("cannot determine the user plugin directory (set HOME or XDG_CONFIG_HOME)")
     })?;
@@ -138,7 +214,12 @@ pub async fn install(style: Style, source: String, sha256: Option<String>) -> Re
         }
     };
 
-    plugin_manifest::record(&info.name, &info.version, source_record, installed_sha256)?;
+    plugin_manifest::record(
+        &info.name,
+        record_version.as_deref().unwrap_or(&info.version),
+        source_record,
+        sha256,
+    )?;
     print_success(
         style,
         &format!(
