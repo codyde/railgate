@@ -31,6 +31,10 @@ pub struct MuxConfig {
     /// 256 KiB per stream, so this is raised to `256 KiB * max_streams` if
     /// smaller.
     pub connection_window: usize,
+    /// Largest payload yamux puts in one data frame. Larger frames mean fewer
+    /// frames (and fewer WebSocket messages/flushes) for bulk transfers; a
+    /// write is still split at this boundary. yamux's default is 16 KiB.
+    pub send_split_size: usize,
 }
 
 /// yamux's minimum per-stream window.
@@ -41,6 +45,7 @@ impl Default for MuxConfig {
         Self {
             max_streams: 512,
             connection_window: 128 * 1024 * 1024,
+            send_split_size: 64 * 1024,
         }
     }
 }
@@ -79,6 +84,7 @@ impl Mux {
             cfg.connection_window
                 .max(MIN_STREAM_WINDOW * cfg.max_streams),
         ));
+        ycfg.set_split_send_size(cfg.send_split_size.max(1024));
         let mode = match side {
             Side::Client => yamux::Mode::Client,
             Side::Relay => yamux::Mode::Server,
