@@ -47,7 +47,7 @@ pub const DASHBOARD_SUBDOMAIN: &str = "dashboard";
 /// memset per WebSocket message — far more than a small yamux frame needs.
 /// 16 KiB still covers typical frames in one read and splits bulk frames
 /// (64 KiB) into a handful of reads whose total zero-fill equals the payload.
-pub const WS_READ_BUFFER: usize = 16 * 1024;
+pub const WS_READ_BUFFER: usize = 8 * 1024;
 
 /// WebSocket settings shared by the relay and the tunnel client.
 pub fn tunnel_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
