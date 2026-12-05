@@ -24,6 +24,7 @@ services (e.g. a Railway private network) from your laptop. Hosting providers
 | `railgate-plugin` | Plugin protocol types + host (spawns `railgate-<name>`, JSON-RPC over stdio). |
 | `railgate` | The single binary (clap CLI) wiring everything together. |
 | `plugins/railway` | `railgate-railway` provider plugin (TypeScript, ported from `cli/src/railway`). |
+| `crates/railgate-cloudflare`, `crates/railgate-namecheap` | DNS provider plugins (`dns` capability). |
 
 ## Protocol v3 (see `crates/railgate-proto/src/lib.rs` for the types)
 
@@ -92,7 +93,34 @@ Host → plugin requests:
 | `targets/resolve` | `{provider_ref, uri}` | `{address}` (host:port dialable *from the relay*) |
 | `shutdown` | `{}` | `{}` |
 
-Capabilities: `auth`, `deploy`, `domains`, `tcp_endpoints`, `targets`.
+Capabilities: `auth`, `deploy`, `domains`, `tcp_endpoints`, `targets`, `dns`.
+
+### DNS plugins (`dns` capability)
+
+Hosting and DNS are separate plugin kinds: a relay on Railway with DNS on
+Cloudflare or Namecheap is the common case. First-party DNS plugins:
+`railgate-cloudflare` and `railgate-namecheap` (Rust, built on the
+`railgate-plugin` SDK).
+
+| Method | Params | Result |
+|---|---|---|
+| `dns/zones` | `{}` | `{zones:[{id, name}]}` |
+| `dns/records/list` | `{zone, name?}` | `{records:[Record]}` |
+| `dns/records/upsert` | `{zone, records:[Record]}` | `{records:[Record]}` (create or update by `type`+`name`) |
+| `dns/records/delete` | `{zone, records:[{type, name}]}` | `{deleted: n}` |
+
+`Record = {type:"A"|"AAAA"|"CNAME"|"TXT", name, value, ttl?}`; `name` is the
+fully-qualified name (e.g. `*.tunnels.example.com`). Upserts only touch the
+named records; every other record in the zone is preserved.
+Provider notes: Cloudflare records are created **DNS-only** (`proxied:false`),
+which Railway custom domains and TCP proxies require. Namecheap's `setHosts`
+replaces the entire host list, so the plugin must read (`getHosts`), merge,
+and write back, and must refuse to write if the read failed.
+
+`railgate domain add` flow: hosting plugin `domains/add` returns the required
+records → if a DNS plugin is configured for the zone (or the user picks one),
+the host calls `dns/records/upsert` with them, then polls `domains/status`.
+Without a DNS plugin the records are printed, as today.
 
 Plugin → host requests (UI is owned by the host for consistent UX):
 `ui/prompt {message, placeholder?, default?, secret?}` → `{value}`,
