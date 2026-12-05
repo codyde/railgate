@@ -404,6 +404,7 @@ async fn register_tunnels(
             kind: route,
             mux: session.mux.clone(),
             control_tx: session.control_tx.clone(),
+            v2: None,
             session: Arc::downgrade(session),
             client_ip: session.peer.clone(),
             pool: Arc::new(Pool::new()),

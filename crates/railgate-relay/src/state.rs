@@ -40,6 +40,8 @@ pub(crate) struct Tunnel {
     pub(crate) kind: RouteKind,
     pub(crate) mux: Mux,
     pub(crate) control_tx: mpsc::Sender<RelayControl>,
+    /// Set for legacy protocol-v2 tunnels (one shared WebSocket, no yamux).
+    pub(crate) v2: Option<Arc<crate::v2::V2Conn>>,
     pub(crate) session: Weak<Session>,
     pub(crate) client_ip: Option<String>,
     pub(crate) pool: Arc<Pool>,
@@ -57,6 +59,9 @@ impl Tunnel {
     pub(crate) fn is_live(&self) -> bool {
         if self.closed.load(Ordering::SeqCst) {
             return false;
+        }
+        if let Some(conn) = &self.v2 {
+            return conn.is_alive();
         }
         match self.session.upgrade() {
             Some(session) => session.alive.load(Ordering::SeqCst) && !session.cancel.is_cancelled(),

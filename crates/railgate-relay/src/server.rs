@@ -219,10 +219,13 @@ async fn route(
         return accept_v3(state, parts.headers, on_upgrade, peer).await;
     }
     if path == V2_CONNECT_PATH {
-        return text_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "Protocol v2 is not supported by this relay build\n",
-        );
+        if !authorized(&state, &parts.headers) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "ok": false, "error": "Invalid token" }),
+            );
+        }
+        return crate::v2::accept(state, parts.headers, on_upgrade, peer).await;
     }
 
     // 3. Subdomain, then path mode.
@@ -275,6 +278,9 @@ async fn route(
             peer: Some(peer),
             path_prefix,
         };
+        if tunnel.v2.is_some() {
+            return crate::v2::forward(state, tunnel, forwarded).await;
+        }
         return forward::forward(state, tunnel, forwarded).await;
     }
 
@@ -425,7 +431,11 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 
 /// Visitor address for logs/dashboard. Behind a trusted proxy (Railway), the
 /// first `X-Forwarded-For` hop is the real client.
-fn effective_client_ip(state: &RelayState, headers: &HeaderMap, peer: SocketAddr) -> String {
+pub(crate) fn effective_client_ip(
+    state: &RelayState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> String {
     if state.cfg.trusted_proxy {
         if let Some(first) = headers
             .get("x-forwarded-for")
