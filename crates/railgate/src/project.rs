@@ -31,6 +31,22 @@ pub struct Project {
     pub relay: Option<String>,
     #[serde(default)]
     pub tunnels: BTreeMap<String, Entry>,
+    /// Optional local forward proxy run alongside the tunnels.
+    #[serde(default)]
+    pub proxy: Option<ProjectProxy>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectProxy {
+    #[serde(default)]
+    pub socks5: Option<String>,
+    #[serde(default)]
+    pub http: Option<String>,
+    #[serde(default)]
+    pub auth: Option<String>,
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -96,16 +112,16 @@ pub fn load(path: &Path) -> Result<Project> {
 pub fn parse(raw: &str) -> Result<Project> {
     let project: Project =
         serde_yaml::from_str(raw).context("could not parse YAML project file")?;
-    if project.tunnels.is_empty() {
-        bail!("project file has no tunnels (add a `tunnels:` map)");
+    if project.tunnels.is_empty() && project.proxy.is_none() {
+        bail!("project file has no tunnels and no `proxy:` block");
     }
     Ok(project)
 }
 
 /// Validate the whole file, returning tunnels in file order.
 pub fn validate(project: &Project) -> Result<Vec<ParsedTunnel>> {
-    if project.tunnels.is_empty() {
-        bail!("project file has no tunnels (add a `tunnels:` map)");
+    if project.tunnels.is_empty() && project.proxy.is_none() {
+        bail!("project file has no tunnels and no `proxy:` block");
     }
     let mut tunnels = Vec::with_capacity(project.tunnels.len());
     for (name, entry) in &project.tunnels {
@@ -413,6 +429,26 @@ tunnels:
             .unwrap_err()
             .to_string()
             .contains("subdomain"));
+    }
+
+    #[test]
+    fn parses_proxy_block() {
+        let project = parse(
+            r#"
+proxy:
+  socks5: 127.0.0.1:1080
+  http: 127.0.0.1:8080
+  auth: "user:pass"
+  allow_lan: false
+"#,
+        )
+        .unwrap();
+        let proxy = project.proxy.as_ref().unwrap();
+        assert_eq!(proxy.socks5.as_deref(), Some("127.0.0.1:1080"));
+        assert_eq!(proxy.http.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(proxy.auth.as_deref(), Some("user:pass"));
+        assert!(!proxy.allow_lan);
+        assert!(validate(&project).unwrap().is_empty());
     }
 
     #[test]

@@ -163,6 +163,7 @@ railgate serve                       run a relay (env-configured)
 railgate http <port> [-s name] [-f] [--inspect[=addr]]  expose local HTTP
 railgate tcp <port> [--remote-port]  expose local TCP
 railgate connect <target> -l <addr>  reach a target from the relay's network
+railgate proxy [--socks5 addr] [--http addr]  local SOCKS5/HTTP egress proxy
 railgate up [-c railgate.yml]        run all tunnels from a project file
 railgate setup [--provider railway | --manual]
 railgate status [-r url] [--relay-name name]  relay health + active tunnels
