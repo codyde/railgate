@@ -598,7 +598,7 @@ where
             RelayControl::RequestLog(log) => {
                 let _ = events.send(ClientEvent::Request(log)).await;
             }
-            RelayControl::RequestLogs(logs) => {
+            RelayControl::RequestLogs { logs } => {
                 for log in logs {
                     let _ = events.send(ClientEvent::Request(log)).await;
                 }
@@ -705,7 +705,7 @@ async fn control_loop(
                             RelayControl::RequestLog(log) => {
                                 let _ = events.send(ClientEvent::Request(log)).await;
                             }
-                            RelayControl::RequestLogs(logs) => {
+                            RelayControl::RequestLogs { logs } => {
                                 for log in logs {
                                     let _ = events.send(ClientEvent::Request(log)).await;
                                 }

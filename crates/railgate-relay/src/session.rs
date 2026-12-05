@@ -533,7 +533,7 @@ where
                 if logs.len() == 1 {
                     RelayControl::RequestLog(logs.pop().expect("one log"))
                 } else {
-                    RelayControl::RequestLogs(logs)
+                    RelayControl::RequestLogs { logs }
                 }
             }
             other => other,

@@ -156,7 +156,12 @@ pub enum RelayControl {
     /// A batch of completed HTTP exchanges. Additive protocol v3 extension:
     /// the legacy v2 protocol is unaffected, and the v3 client accepts both
     /// this and the single [`RelayControl::RequestLog`] form.
-    RequestLogs(Vec<RequestLog>),
+    ///
+    /// A struct variant because serde's internally-tagged representation
+    /// cannot serialize a newtype variant wrapping a sequence.
+    RequestLogs {
+        logs: Vec<RequestLog>,
+    },
     Ping {
         nonce: u64,
     },
@@ -215,6 +220,29 @@ mod tests {
         assert_eq!(s, r#"{"type":"http","tunnel":"web","peer":"1.2.3.4"}"#);
         let c: StreamOpen = serde_json::from_str(r#"{"type":"control"}"#).unwrap();
         assert_eq!(c, StreamOpen::Control);
+    }
+
+    #[test]
+    fn relay_control_log_batch_roundtrips() {
+        let log = RequestLog {
+            tunnel: "web".into(),
+            method: "GET".into(),
+            path: "/".into(),
+            status: 200,
+            duration_ms: 1.5,
+            bytes_in: 0,
+            bytes_out: 12,
+        };
+        let msg = RelayControl::RequestLogs {
+            logs: vec![log.clone(), log],
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(
+            json.starts_with(r#"{"type":"request-logs","logs":["#),
+            "{json}"
+        );
+        let back: RelayControl = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
     }
 
     #[test]
