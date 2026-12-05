@@ -25,10 +25,12 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use railgate_proto::{
-    read_frame, write_frame, ClientControl, Mux, MuxConfig, RegisteredTunnel, RelayControl, Side,
-    StreamOpen, TunnelKind, TunnelSpec, WsByteStream, PROTOCOL_VERSION, V3_CONNECT_PATH,
+    read_frame, write_frame, ClientControl, Mux, MuxConfig, MuxIncoming, RegisteredTunnel,
+    RelayControl, Side, StreamOpen, TunnelKind, TunnelSpec, WsByteStream, PROTOCOL_VERSION,
+    V3_CONNECT_PATH,
 };
 use railgate_relay::{serve_with_shutdown, RelayConfig};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -223,7 +225,7 @@ pub async fn try_connect_with_token(
         .await
         .map_err(|err| format!("websocket connect failed: {err:?}"))?;
 
-    let (mux, mut incoming) = Mux::spawn(WsByteStream::new(ws), Side::Client, MuxConfig::default());
+    let (mux, incoming) = Mux::spawn(WsByteStream::new(ws), Side::Client, MuxConfig::default());
 
     let mut control = mux
         .open()
@@ -279,11 +281,21 @@ pub async fn try_connect_with_token(
 
     let streams_opened = Arc::new(AtomicUsize::new(0));
     let counter = streams_opened.clone();
-    let marker_owned = marker.to_string();
+    spawn_upstream(incoming, counter, marker.to_string());
+    Ok(TestTunnel {
+        registered,
+        events: evt_rx,
+        streams_opened,
+        marker: marker.to_string(),
+    })
+}
+
+/// Serve the hyper test upstream on every incoming tunnel stream.
+pub fn spawn_upstream(mut incoming: MuxIncoming, counter: Arc<AtomicUsize>, marker: String) {
     tokio::spawn(async move {
         while let Some(mut stream) = incoming.accept().await {
             counter.fetch_add(1, Ordering::SeqCst);
-            let marker = marker_owned.clone();
+            let marker = marker.clone();
             tokio::spawn(async move {
                 // Consume the StreamOpen preamble; everything after is HTTP/1.1.
                 let _ = read_frame::<_, StreamOpen>(&mut stream).await;
@@ -298,12 +310,99 @@ pub async fn try_connect_with_token(
             });
         }
     });
+}
 
+/// Like [`connect_tunnel`], but every stream gets `response` as raw bytes.
+/// Used to exercise response parsing and malformed-upstream handling.
+pub async fn connect_tunnel_raw(
+    relay: &TestRelay,
+    specs: Vec<TunnelSpec>,
+    response: &'static [u8],
+) -> TestTunnel {
+    try_connect_raw(relay, relay.token.as_deref(), specs, response)
+        .await
+        .unwrap_or_else(|err| panic!("tunnel registration failed: {err}"))
+}
+
+pub async fn try_connect_raw(
+    relay: &TestRelay,
+    token: Option<&str>,
+    specs: Vec<TunnelSpec>,
+    response: &'static [u8],
+) -> Result<TestTunnel, String> {
+    let url = format!("ws://127.0.0.1:{}{}", relay.port, V3_CONNECT_PATH);
+    let mut request: Request<()> = url.as_str().into_client_request().unwrap();
+    if let Some(token) = token {
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    }
+    let (ws, _) = connect_async(request)
+        .await
+        .map_err(|err| format!("websocket connect failed: {err:?}"))?;
+    let (mux, mut incoming) = Mux::spawn(WsByteStream::new(ws), Side::Client, MuxConfig::default());
+    let mut control = mux
+        .open()
+        .await
+        .map_err(|err| format!("open control stream: {err:?}"))?;
+    write_frame(&mut control, &StreamOpen::Control)
+        .await
+        .map_err(|err| format!("write control open: {err:?}"))?;
+    let (mut read_half, mut write_half) = tokio::io::split(control);
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ClientControl>();
+    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<RelayControl>();
+    tokio::spawn(async move {
+        while let Some(message) = ctl_rx.recv().await {
+            if write_frame(&mut write_half, &message).await.is_err() {
+                break;
+            }
+        }
+    });
+    let pong_tx = ctl_tx.clone();
+    let events = evt_tx.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(message)) = read_frame::<_, RelayControl>(&mut read_half).await {
+            if let RelayControl::Ping { nonce } = &message {
+                let _ = pong_tx.send(ClientControl::Pong { nonce: *nonce });
+            }
+            if events.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    ctl_tx
+        .send(ClientControl::Register {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: "railgate-test-client".to_string(),
+            tunnels: specs,
+        })
+        .map_err(|err| format!("send register: {err}"))?;
+    let first = timeout(Duration::from_secs(5), evt_rx.recv())
+        .await
+        .map_err(|_| "timed out waiting for register reply".to_string())?
+        .ok_or_else(|| "control stream closed before register reply".to_string())?;
+    let registered = match first {
+        RelayControl::Registered { tunnels, .. } => tunnels,
+        RelayControl::Error { message, .. } => return Err(message),
+        other => return Err(format!("unexpected reply: {other:?}")),
+    };
+    let streams_opened = Arc::new(AtomicUsize::new(0));
+    let counter = streams_opened.clone();
+    tokio::spawn(async move {
+        while let Some(mut stream) = incoming.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = read_frame::<_, StreamOpen>(&mut stream).await;
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
     Ok(TestTunnel {
         registered,
         events: evt_rx,
         streams_opened,
-        marker: marker.to_string(),
+        marker: "raw".to_string(),
     })
 }
 
@@ -379,6 +478,30 @@ async fn upstream(
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/plain")
             .body(full("too late"))
+            .unwrap()
+    } else if path.ends_with("/no-content") {
+        Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(empty())
+            .unwrap()
+    } else if path.ends_with("/not-modified") {
+        Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header("etag", "\"v1\"")
+            .body(empty())
+            .unwrap()
+    } else if path.ends_with("/chunked") {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(SlowBody::new(100 * 1024).boxed())
+            .unwrap()
+    } else if path.ends_with("/big") {
+        let body = vec![b'z'; 50 * 1024 * 1024];
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(full(body))
             .unwrap()
     } else if path.ends_with("/hello") {
         Response::builder()
