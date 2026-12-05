@@ -1,0 +1,25 @@
+# Relay image for releases: packages the static musl binaries the release
+# workflow already built, so multi-arch images don't recompile Rust under QEMU.
+# Build context: a directory containing <amd64|arm64>/railgate.
+# For building from source, use Dockerfile.relay.
+
+FROM alpine:3 AS dirs
+RUN mkdir -p /out/data /out/tmp
+
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG TARGETARCH
+
+COPY ${TARGETARCH}/railgate /railgate
+COPY --from=dirs --chown=65532:65532 /out/data /data
+COPY --from=dirs --chown=65532:65532 /out/tmp /tmp
+
+ENV RAILGATE_DATA_DIR=/data
+ENV TMPDIR=/tmp
+ENV PORT=3000
+
+EXPOSE 3000
+
+# numeric form of distroless' `nonroot` user
+USER 65532:65532
+
+ENTRYPOINT ["/railgate", "serve"]

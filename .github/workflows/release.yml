@@ -203,13 +203,32 @@ jobs:
 
   relay-image:
     name: relay image (ghcr.io)
-    needs: meta
+    # Package the musl binaries from the build matrix instead of compiling
+    # inside Docker: building arm64 under QEMU took over 90 minutes.
+    needs: [meta, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: railgate-*-unknown-linux-musl
+          path: dist/artifacts
+          merge-multiple: true
+
+      - name: Stage per-arch binaries
+        run: |
+          VERSION="${{ needs.meta.outputs.version }}"
+          for pair in amd64:x86_64 arm64:aarch64; do
+            arch="${pair%%:*}"; triple="${pair##*:}-unknown-linux-musl"
+            mkdir -p "dist/docker/$arch"
+            tar -xzf "dist/artifacts/railgate-$VERSION-$triple.tar.gz" -C "dist/docker/$arch" ./railgate
+            chmod 0755 "dist/docker/$arch/railgate"
+          done
+          ls -l dist/docker/*/railgate
 
       - uses: docker/setup-qemu-action@v3
 
@@ -223,13 +242,11 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: .
-          file: Dockerfile.relay
+          context: dist/docker
+          file: Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ needs.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
   npm-packages:
     name: npm tarballs
