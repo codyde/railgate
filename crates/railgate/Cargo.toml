@@ -10,9 +10,9 @@ name = "railgate"
 path = "src/main.rs"
 
 [features]
-default = []
-# Links the relay server library into `railgate serve`. Off until the relay
-# crate's library API lands.
+# `railgate serve` links the relay library. Enabled by default; build with
+# `--no-default-features` for a client-only binary (serve becomes a stub).
+default = ["relay"]
 relay = ["dep:railgate-relay"]
 
 [dependencies]
