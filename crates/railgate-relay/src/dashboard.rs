@@ -23,6 +23,8 @@ pub(crate) struct ActiveTunnelView {
     pub subdomain: String,
     pub kind: String,
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_addr: Option<String>,
     pub client_ip: Option<String>,
     pub opened_at: i64,
     pub request_count: u64,

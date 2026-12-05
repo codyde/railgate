@@ -318,7 +318,9 @@ async fn acquire_connection(
         },
     )
     .await?;
-    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let mut builder = hyper::client::conn::http1::Builder::new();
+    builder.max_buf_size(crate::HTTP_MAX_BUF_SIZE);
+    let (sender, connection) = builder.handshake(TokioIo::new(stream)).await?;
     tokio::spawn(async move {
         if let Err(err) = connection.with_upgrades().await {
             tracing::debug!(error = %err, "tunnel http connection ended");

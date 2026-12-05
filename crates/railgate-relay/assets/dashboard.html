@@ -69,8 +69,8 @@
     <h2>Active tunnels (<span id="active-count">0</span>)</h2>
     <table>
       <thead><tr>
-        <th>Tunnel</th><th>URL</th><th>Client</th><th>Opened</th>
-        <th class="num">Requests</th><th class="num">WS</th><th class="num">In-flight</th>
+        <th>Tunnel</th><th>Endpoint</th><th>Client</th><th>Opened</th>
+        <th class="num">Requests / Conns</th><th class="num">WS</th><th class="num">In-flight</th>
       </tr></thead>
       <tbody id="active-body"></tbody>
     </table>
@@ -120,17 +120,22 @@ function render(data) {
   $("history-count").textContent = history.length;
 
   $("active-body").innerHTML = active.length
-    ? active.map((t) =>
-        "<tr>" +
-        "<td><span class='dot live'></span>" + esc(t.subdomain) + "</td>" +
-        "<td><a href='" + esc(t.url) + "' target='_blank' rel='noopener'>" + esc(t.url) + "</a></td>" +
-        "<td class='muted'>" + esc(t.clientIp || "-") + "</td>" +
-        "<td class='muted'>" + esc(fmtTime(t.openedAt)) + "</td>" +
-        "<td class='num'>" + t.requestCount + "</td>" +
-        "<td class='num'>" + t.wsConnections + "</td>" +
-        "<td class='num'>" + t.pendingRequests + "</td>" +
-        "</tr>"
-      ).join("")
+    ? active.map((t) => {
+        const kind = t.kind || "http";
+        const endpoint = kind === "tcp" ? "tcp://" + (t.tcpAddr || "") : t.url;
+        const endpointCell = kind === "tcp"
+          ? "<td><span class='muted'>" + esc(endpoint) + "</span></td>"
+          : "<td><a href='" + esc(endpoint) + "' target='_blank' rel='noopener'>" + esc(endpoint) + "</a></td>";
+        return "<tr>" +
+          "<td><span class='dot live'></span>" + esc(t.subdomain) + "</td>" +
+          endpointCell +
+          "<td class='muted'>" + esc(t.clientIp || "-") + "</td>" +
+          "<td class='muted'>" + esc(fmtTime(t.openedAt)) + "</td>" +
+          "<td class='num'>" + t.requestCount + "</td>" +
+          "<td class='num'>" + t.wsConnections + "</td>" +
+          "<td class='num'>" + t.pendingRequests + "</td>" +
+          "</tr>";
+      }).join("")
     : "<tr><td colspan='7' class='empty'>No active tunnels.</td></tr>";
 
   $("history-body").innerHTML = history.length
