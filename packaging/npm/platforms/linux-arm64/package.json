@@ -1,6 +1,6 @@
 {
   "name": "@railgate/cli-linux-arm64",
-  "version": "0.7.0-alpha.2",
+  "version": "0.7.0-alpha.3",
   "description": "railgate v2 native binary for linux arm64 (musl).",
   "os": [
     "linux"
