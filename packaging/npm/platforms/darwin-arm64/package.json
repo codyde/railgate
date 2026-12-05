@@ -1,6 +1,6 @@
 {
   "name": "@railgate/cli-darwin-arm64",
-  "version": "0.7.0-alpha.1",
+  "version": "0.7.0-alpha.2",
   "description": "railgate v2 native binary for macOS arm64.",
   "os": [
     "darwin"
