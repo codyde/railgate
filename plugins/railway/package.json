@@ -1,6 +1,6 @@
 {
   "name": "@railgate/railway",
-  "version": "0.1.0",
+  "version": "0.7.0-alpha.1",
   "description": "Railway hosting provider plugin for railgate v2.",
   "type": "commonjs",
   "bin": {
