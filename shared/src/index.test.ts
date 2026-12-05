@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import {
   generateSubdomain,
   parseMessage,
@@ -10,6 +10,7 @@ import {
   streamBodyFrames,
   stripHopByHopHeaders,
   sanitizeCloseCode,
+  DRAIN_POLL_INTERVAL_MS,
   FRAME_RESPONSE_BODY,
   BODY_CHUNK_SIZE,
   WS_READY_OPEN,
@@ -106,6 +107,82 @@ describe("streamBodyFrames", () => {
       sink.frames.map((f) => decodeBinaryFrame(f).payload)
     );
     expect(reassembled.equals(body)).toBe(true);
+  });
+
+  it("pauses the source while the sink is backed up and resumes on socket drain", async () => {
+    const socket = new PassThrough();
+    const state = { buffered: 2 * 1024 };
+    const frames: Buffer[] = [];
+    const sink = {
+      frames,
+      readyState: WS_READY_OPEN,
+      get bufferedAmount() {
+        return state.buffered;
+      },
+      _socket: socket as unknown as NodeJS.ReadWriteStream,
+      send(data: Buffer | Uint8Array) {
+        frames.push(Buffer.from(data));
+        state.buffered += 1;
+      },
+    } satisfies FrameSink & { frames: Buffer[] };
+
+    const source = new Readable({ read() {} });
+    let ended = false;
+    streamBodyFrames(
+      source,
+      sink,
+      FRAME_RESPONSE_BODY,
+      "drain-1",
+      () => {
+        ended = true;
+      },
+      { highWaterMark: 1024 }
+    );
+
+    source.push(Buffer.alloc(512, 1));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(frames).toHaveLength(1);
+    expect(source.isPaused()).toBe(true);
+
+    // The socket frees up: the drain listener resumes the source without the
+    // 25 ms polling loop.
+    state.buffered = 0;
+    socket.emit("drain");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(source.isPaused()).toBe(false);
+
+    source.push(Buffer.alloc(512, 2));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(frames).toHaveLength(2);
+
+    source.push(null);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ended).toBe(true);
+  });
+
+  it("falls back to polling when the sink exposes no socket", async () => {
+    const sink = mockSink();
+    sink.bufferedAmount = 4096;
+    const source = new Readable({ read() {} });
+
+    streamBodyFrames(
+      source,
+      sink,
+      FRAME_RESPONSE_BODY,
+      "drain-2",
+      () => {},
+      { highWaterMark: 1024 }
+    );
+
+    source.push(Buffer.alloc(256, 3));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(source.isPaused()).toBe(true);
+
+    sink.bufferedAmount = 0;
+    await new Promise((r) => setTimeout(r, DRAIN_POLL_INTERVAL_MS * 3));
+    expect(source.isPaused()).toBe(false);
+
+    source.destroy();
   });
 
   it("aborts and skips onEnd when maxBytes is exceeded", async () => {

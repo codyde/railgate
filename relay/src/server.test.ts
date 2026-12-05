@@ -26,7 +26,18 @@ const TOKEN = "test-token";
 interface MockClient {
   ws: WebSocket;
   notices: ServerMessage[];
+  /** IDs the relay asked us to pause (visitor reading slowly). */
+  flowPauses: string[];
+  /** IDs the relay told us to resume after the visitor drained. */
+  flowResumes: string[];
 }
+
+/** Size of the body streamed for /big. Large enough to overflow the relay's
+ * response buffer several times over, small enough to finish in a test. */
+const BIG_BODY_BYTES = 16 * 1024 * 1024;
+/** Bytes to send per event-loop turn so an incoming flow-pause is observed
+ * promptly instead of the whole body landing in flight at once. */
+const BIG_BATCH_BYTES = 256 * 1024;
 
 function startMockClient(port: number, subdomain: string): Promise<MockClient> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}${CONTROL_PATH}`, {
@@ -38,6 +49,42 @@ function startMockClient(port: number, subdomain: string): Promise<MockClient> {
     { path: string; headers: Record<string, string | string[]>; chunks: Buffer[] }
   >();
   const notices: ServerMessage[] = [];
+  const flowPauses: string[] = [];
+  const flowResumes: string[] = [];
+  const pausedBig = new Set<string>();
+  const bigStreams = new Map<string, { sent: number; size: number }>();
+  /** Guard so resume events cannot stack multiple pump chains for one stream. */
+  const pumpScheduled = new Set<string>();
+
+  const schedulePump = (id: string): void => {
+    if (pumpScheduled.has(id)) return;
+    pumpScheduled.add(id);
+    setImmediate(() => {
+      pumpScheduled.delete(id);
+      pumpBig(id);
+    });
+  };
+
+  const pumpBig = (id: string): void => {
+    const state = bigStreams.get(id);
+    if (!state || pausedBig.has(id) || ws.readyState !== WebSocket.OPEN) return;
+
+    let budget = BIG_BATCH_BYTES;
+    while (budget > 0 && state.sent < state.size) {
+      const n = Math.min(64 * 1024, state.size - state.sent, budget);
+      ws.send(encodeBinaryFrame(FRAME_RESPONSE_BODY, id, Buffer.alloc(n, 0x61)));
+      state.sent += n;
+      budget -= n;
+    }
+
+    if (state.sent >= state.size) {
+      bigStreams.delete(id);
+      ws.send(serializeMessage({ type: "response-end", id }));
+      return;
+    }
+    if (pausedBig.has(id)) return;
+    schedulePump(id);
+  };
 
   ws.on("message", (data, isBinary) => {
     if (isBinary) {
@@ -50,6 +97,13 @@ function startMockClient(port: number, subdomain: string): Promise<MockClient> {
     const msg = parseMessage(data.toString()) as ServerMessage;
     if (msg.type === "notice") {
       notices.push(msg);
+    } else if (msg.type === "flow-pause") {
+      flowPauses.push(msg.id);
+      pausedBig.add(msg.id);
+    } else if (msg.type === "flow-resume") {
+      flowResumes.push(msg.id);
+      pausedBig.delete(msg.id);
+      schedulePump(msg.id);
     } else if (msg.type === "request-head") {
       inflight.set(msg.id, { path: msg.path, headers: msg.headers, chunks: [] });
     } else if (msg.type === "request-end") {
@@ -63,7 +117,22 @@ function startMockClient(port: number, subdomain: string): Promise<MockClient> {
       };
       let body: Buffer;
 
-      if (entry.path.includes("/html")) {
+      if (entry.path.includes("/big")) {
+        ws.send(
+          serializeMessage({
+            type: "response-head",
+            id: msg.id,
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              "content-length": String(BIG_BODY_BYTES),
+            },
+          })
+        );
+        bigStreams.set(msg.id, { sent: 0, size: BIG_BODY_BYTES });
+        pumpBig(msg.id);
+        return;
+      } else if (entry.path.includes("/html")) {
         headers = { "content-type": "text/html; charset=utf-8" };
         body = Buffer.from(`<head></head><link href="/style.css">`);
       } else if (entry.path.includes("/redirect")) {
@@ -96,8 +165,54 @@ function startMockClient(port: number, subdomain: string): Promise<MockClient> {
     ws.on("message", (data, isBinary) => {
       if (isBinary) return;
       const msg = parseMessage(data.toString()) as ServerMessage;
-      if (msg.type === "registered") resolve({ ws, notices });
+      if (msg.type === "registered") {
+        resolve({ ws, notices, flowPauses, flowResumes });
+      }
     });
+  });
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  label: string,
+  timeoutMs = 5_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+/** Start a request and resolve once its response head arrives, leaving the
+ * body unread so the relay's downstream buffers fill up. */
+function startSlowDownload(port: number, path: string): Promise<http.IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(
+      { hostname: "127.0.0.1", port, path },
+      (res) => {
+        // Pause at the TCP level too: IncomingMessage.pause() alone can leave
+        // Node's HTTP parser draining the socket into its own buffer.
+        res.socket?.pause();
+        res.pause();
+        resolve(res);
+      }
+    );
+    req.on("error", reject);
+  });
+}
+
+function resumeDownload(res: http.IncomingMessage): void {
+  res.socket?.resume();
+  res.resume();
+}
+
+function finishResponse(res: http.IncomingMessage): Promise<void> {
+  return new Promise((resolve) => {
+    res.once("end", () => resolve());
+    res.once("close", () => resolve());
+    resumeDownload(res);
   });
 }
 
@@ -228,6 +343,70 @@ describe("relay streaming proxy (protocol v2)", () => {
     expect(res.status).toBe(200);
     expect(res.body.length).toBe(payload.length);
     expect(res.body.equals(payload)).toBe(true);
+  });
+
+  it("flow-pauses a slow visitor without buffering the whole body", async () => {
+    client.flowPauses.length = 0;
+    client.flowResumes.length = 0;
+
+    const res = await startSlowDownload(port, "/_t/test/big");
+
+    let peak = 0;
+    const sampler = setInterval(() => {
+      peak = Math.max(peak, relay.pendingBufferedBytes());
+    }, 5);
+
+    try {
+      await waitFor(() => client.flowPauses.length > 0, "flow-pause");
+      // If backpressure were missing, the mock client would keep blasting
+      // frames into the relay's in-memory response buffer during this window.
+      await new Promise((r) => setTimeout(r, 200));
+    } finally {
+      clearInterval(sampler);
+    }
+
+    expect(client.flowPauses.length).toBeGreaterThan(0);
+    // The mock client only sends a 256 KiB batch per event-loop turn, so once
+    // flow-pause lands the relay's own queue stays tiny — nowhere near the
+    // full 16 MiB body.
+    expect(peak).toBeLessThan(2 * 1024 * 1024);
+
+    // Drain the visitor; the client must finish the body.
+    const pausedId = client.flowPauses[0];
+    await finishResponse(res);
+    await waitFor(
+      () => client.flowResumes.includes(pausedId),
+      "flow-resume after drain"
+    );
+  });
+
+  it("sends flow-resume after the visitor starts draining", async () => {
+    client.flowPauses.length = 0;
+    client.flowResumes.length = 0;
+
+    const res = await startSlowDownload(port, "/_t/test/big");
+    await waitFor(() => client.flowPauses.length > 0, "flow-pause");
+
+    // Let the OS/ws buffers settle while the visitor is not reading: once the
+    // kernel socket buffer is full, no more drains can occur and the resume
+    // count must stop moving.
+    let resumesBefore = -1;
+    const settleDeadline = Date.now() + 3_000;
+    while (resumesBefore !== client.flowResumes.length && Date.now() < settleDeadline) {
+      resumesBefore = client.flowResumes.length;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    expect(client.flowResumes.length).toBe(resumesBefore);
+
+    // Reading the response frees the socket, triggering the drain and resume.
+    resumeDownload(res);
+    await waitFor(
+      () => client.flowResumes.length > resumesBefore,
+      "flow-resume after drain"
+    );
+
+    await finishResponse(res);
   });
 
   it("serves the dashboard at the relay root", async () => {

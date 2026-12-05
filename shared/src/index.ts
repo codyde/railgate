@@ -79,6 +79,26 @@ export interface ResponseErrorMessage {
   message: string;
 }
 
+/**
+ * Either direction: the receiver of a body stream has a full downstream write
+ * buffer, so the sender must stop emitting frames for this stream id until it
+ * receives a matching `flow-resume`.
+ *
+ * Optional protocol-v2 addition: older peers ignore unknown message types, so
+ * a new sender paired with an old receiver (or vice versa) still works — it
+ * just loses backpressure on that direction.
+ */
+export interface FlowPauseMessage {
+  type: "flow-pause";
+  id: string;
+}
+
+/** Either direction: the downstream buffer drained; resume sending frames. */
+export interface FlowResumeMessage {
+  type: "flow-resume";
+  id: string;
+}
+
 export interface PingMessage {
   type: "ping";
 }
@@ -155,7 +175,9 @@ export type ClientMessage =
   | PongMessage
   | WsOpenedMessage
   | WsFailedMessage
-  | WsCloseMessage;
+  | WsCloseMessage
+  | FlowPauseMessage
+  | FlowResumeMessage;
 
 export type ServerMessage =
   | RegisteredMessage
@@ -166,7 +188,9 @@ export type ServerMessage =
   | ErrorMessage
   | NoticeMessage
   | WsOpenMessage
-  | WsCloseMessage;
+  | WsCloseMessage
+  | FlowPauseMessage
+  | FlowResumeMessage;
 
 export type ControlMessage = ClientMessage | ServerMessage;
 
@@ -222,6 +246,21 @@ export const DEFAULT_HIGH_WATER_MARK = 8 * 1024 * 1024;
  * importing it into shared). */
 export const WS_READY_OPEN = 1;
 
+/** Minimal view of the TCP socket behind a `ws` WebSocket. */
+export type UnderlyingSocket = NodeJS.ReadWriteStream & {
+  /** Present on net.Socket; typed optional so lightweight doubles can omit it. */
+  destroyed?: boolean;
+};
+
+/**
+ * The TCP socket underneath a `ws` WebSocket. The library exposes it as
+ * `_socket` at runtime, but `@types/ws` does not declare it; this typed accessor
+ * keeps the cast in one place.
+ */
+export function underlyingSocket(ws: unknown): UnderlyingSocket | null {
+  return (ws as { _socket?: UnderlyingSocket | null })._socket ?? null;
+}
+
 export function* chunkBuffer(
   buf: Buffer,
   size = BODY_CHUNK_SIZE
@@ -235,11 +274,43 @@ export function* chunkBuffer(
   }
 }
 
+/** Fallback poll interval used only when the sink exposes no TCP socket. */
+export const DRAIN_POLL_INTERVAL_MS = 25;
+
+/**
+ * Pause a readable without letting Node's HTTP parser keep draining its socket
+ * into the process. `IncomingMessage.pause()` alone only stops `data` events;
+ * on a fast local link the parser can still read ahead by megabytes. Pausing the
+ * underlying socket applies real TCP backpressure.
+ */
+export function pauseReadable(source: Readable): void {
+  source.pause();
+  const socket = (source as unknown as { socket?: UnderlyingSocket }).socket;
+  if (socket && typeof socket.pause === "function" && !socket.destroyed) {
+    socket.pause();
+  }
+}
+
+/** Counterpart to pauseReadable. */
+export function resumeReadable(source: Readable): void {
+  const socket = (source as unknown as { socket?: UnderlyingSocket }).socket;
+  if (socket && typeof socket.resume === "function" && !socket.destroyed) {
+    socket.resume();
+  }
+  source.resume();
+}
+
 /** Minimal view of a `ws` WebSocket used for sending binary frames. */
 export interface FrameSink {
   send(data: Buffer | Uint8Array): void;
   bufferedAmount: number;
   readyState: number;
+  /**
+   * The TCP socket underneath a `ws` WebSocket (the library exposes it as
+   * `_socket`). Optional so tests and other sinks can omit it; when absent we
+   * fall back to polling `bufferedAmount`.
+   */
+  _socket?: UnderlyingSocket | null;
 }
 
 export interface StreamFramesOptions {
@@ -251,9 +322,58 @@ export interface StreamFramesOptions {
 }
 
 /**
+ * Wait until `sink` has room again, then call `done`.
+ *
+ * Prefers the socket's `'drain'` event so we wake up exactly when the kernel /
+ * ws sender buffer empties instead of polling every 25 ms. `ws` may keep bytes
+ * in its own sender queue after the socket drains (it flushes them *on*
+ * drain), so a single drain is not always enough — if `bufferedAmount` is
+ * still above the mark we arm the listener again. Sinks without an exposed
+ * socket (test doubles) keep the small polling fallback.
+ */
+function waitForDrain(sink: FrameSink, hwm: number, done: () => void): void {
+  const socket = sink._socket;
+  if (!socket || typeof socket.once !== "function") {
+    const timer = setInterval(() => {
+      if (sink.readyState !== WS_READY_OPEN || sink.bufferedAmount <= hwm) {
+        clearInterval(timer);
+        done();
+      }
+    }, DRAIN_POLL_INTERVAL_MS);
+    return;
+  }
+
+  let settled = false;
+  const cleanup = () => {
+    socket.removeListener("drain", onDrain);
+    socket.removeListener("close", onGone);
+    socket.removeListener("error", onGone);
+  };
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    done();
+  };
+  const onGone = () => finish();
+  const onDrain = () => {
+    if (settled) return;
+    if (sink.readyState === WS_READY_OPEN && sink.bufferedAmount > hwm) {
+      socket.once("drain", onDrain);
+      return;
+    }
+    finish();
+  };
+
+  socket.once("drain", onDrain);
+  socket.once("close", onGone);
+  socket.once("error", onGone);
+}
+
+/**
  * Pipe a Readable body into chunked binary frames on `sink`, applying simple
- * backpressure (pause the source while the socket buffer is draining) and an
- * optional size limit. Calls `onEnd` when the source ends normally.
+ * backpressure (pause the source until the socket drains) and an optional size
+ * limit. Calls `onEnd` when the source ends normally.
  */
 export function streamBodyFrames(
   source: Readable,
@@ -266,6 +386,22 @@ export function streamBodyFrames(
   const hwm = options.highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
   let total = 0;
   let aborted = false;
+  let waitingForDrain = false;
+
+  const maybePause = () => {
+    if (aborted || waitingForDrain) return;
+    if (sink.readyState !== WS_READY_OPEN) return;
+    if (sink.bufferedAmount <= hwm) return;
+
+    waitingForDrain = true;
+    pauseReadable(source);
+    waitForDrain(sink, hwm, () => {
+      waitingForDrain = false;
+      if (aborted) return;
+      if (sink.readyState !== WS_READY_OPEN) return;
+      resumeReadable(source);
+    });
+  };
 
   source.on("data", (chunk: Buffer) => {
     if (aborted) return;
@@ -285,18 +421,7 @@ export function streamBodyFrames(
       sink.send(encodeBinaryFrame(opcode, id, piece));
     }
 
-    if (sink.bufferedAmount > hwm) {
-      source.pause();
-      const timer = setInterval(() => {
-        if (
-          sink.readyState !== WS_READY_OPEN ||
-          sink.bufferedAmount <= hwm
-        ) {
-          clearInterval(timer);
-          source.resume();
-        }
-      }, 25);
-    }
+    maybePause();
   });
 
   source.once("end", () => {
