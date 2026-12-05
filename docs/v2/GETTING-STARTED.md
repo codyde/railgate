@@ -293,6 +293,29 @@ instead of the configured ones; `-t <token>` overrides its token. `-t` without
 `-r` is ignored because `status` only reads tokens from the config for saved
 relays.
 
+## Use the relay as a forward proxy
+
+```sh
+railgate proxy                                # SOCKS5 on 127.0.0.1:1080
+railgate proxy --http 127.0.0.1:8080         # add HTTP proxy on :8080
+railgate proxy --socks5 127.0.0.1:1080 \
+  --http 127.0.0.1:8080 --proxy-auth user:pass
+```
+
+`railgate proxy` accepts SOCKS5 CONNECT (IPv4, IPv6 and domain names) and
+HTTP `CONNECT` / absolute-form `http://` requests. It opens
+`Connect` streams on one shared relay session, so the relay's
+`RAILGATE_CONNECT_ALLOW` and any scoped token's `connect_allow` decide what is
+reachable. Denied targets get SOCKS reply `0x02` (HTTP 403); unreachable
+targets get `0x04` (HTTP 502).
+
+Listeners bind loopback by default. A non-loopback address is refused unless
+you pass `--allow-lan`, which prints a warning. **This is an egress proxy into
+your relay's network**: anyone who can reach the listener can use that access.
+Keep it loopback-only and use a scoped relay token restricted to the targets
+you mean to expose. In `railgate.yml`, add a top-level `proxy:` block (same
+fields, `auth:` instead of `--proxy-auth`); `up` runs it alongside the tunnels.
+
 ## Bind a custom wildcard domain
 
 Custom domains require a relay deployed through a hosting provider plugin, so

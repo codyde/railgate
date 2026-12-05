@@ -15,6 +15,9 @@
 //! - [`run_connect`] listens locally and forwards every accepted connection to
 //!   a target reachable *from the relay* using
 //!   [`railgate_proto::StreamOpen::Connect`].
+//! - [`ConnectSession`] exposes the same relay session as a reusable dialer
+//!   (`dial(target)`), which the CLI's forward proxy uses without binding a
+//!   fixed local target.
 //!
 //! Both functions take an [`mpsc::Sender`] for [`ClientEvent`]s and a
 //! `shutdown` future. When `shutdown` resolves the WebSocket is closed cleanly
@@ -63,7 +66,7 @@ use railgate_proto::{
 };
 use tokio::io::{copy_bidirectional_with_sizes, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -283,6 +286,319 @@ impl ConnectConfig {
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
         self
+    }
+}
+
+/// Configuration for a reusable [`ConnectSession`] (proxy/dialer mode).
+#[derive(Debug, Clone)]
+pub struct ConnectSessionConfig {
+    pub relay_url: String,
+    pub token: Option<String>,
+    pub reconnect: ReconnectPolicy,
+}
+
+impl ConnectSessionConfig {
+    pub fn new(relay_url: impl Into<String>) -> Self {
+        Self {
+            relay_url: relay_url.into(),
+            token: None,
+            reconnect: ReconnectPolicy::default(),
+        }
+    }
+
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+}
+
+/// Why a [`ConnectSession::dial`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectError {
+    /// The relay's connect allowlist (or disabled feature) refused the target.
+    Denied(String),
+    /// The relay could not reach the target (DNS, refused, timeout).
+    Unreachable(String),
+    /// Session/protocol failure.
+    General(String),
+}
+
+impl ConnectError {
+    pub fn message(&self) -> &str {
+        match self {
+            ConnectError::Denied(message)
+            | ConnectError::Unreachable(message)
+            | ConnectError::General(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+/// A long-lived reverse-connect session that can dial arbitrary targets via
+/// the relay. Used by forward proxies; [`run_connect`] remains the local
+/// listener variant.
+pub struct ConnectSession {
+    dial_tx: mpsc::Sender<DialRequest>,
+    stop: watch::Sender<bool>,
+    task: StdMutex<Option<JoinHandle<()>>>,
+}
+
+struct DialRequest {
+    target: String,
+    reply: oneshot::Sender<Result<MuxStream, ConnectError>>,
+}
+
+impl ConnectSession {
+    /// Connect (and keep reconnecting) without binding a local listener.
+    pub fn start(
+        cfg: ConnectSessionConfig,
+        events: mpsc::Sender<ClientEvent>,
+    ) -> anyhow::Result<Self> {
+        let ws_url = normalize_ws_url(&cfg.relay_url)?;
+        let (dial_tx, dial_rx) = mpsc::channel(128);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(proxy_session_loop(
+            ws_url,
+            cfg.token,
+            cfg.reconnect,
+            dial_rx,
+            events,
+            stop_rx,
+        ));
+        Ok(Self {
+            dial_tx,
+            stop: stop_tx,
+            task: StdMutex::new(Some(task)),
+        })
+    }
+
+    /// Open a relay-side connection to `target` (`host:port`).
+    pub async fn dial(&self, target: &str) -> Result<MuxStream, ConnectError> {
+        let target = target.trim().to_owned();
+        if target.is_empty() {
+            return Err(ConnectError::General("empty connect target".into()));
+        }
+        let (reply, response) = oneshot::channel();
+        if self
+            .dial_tx
+            .send(DialRequest { target, reply })
+            .await
+            .is_err()
+        {
+            return Err(ConnectError::General("connect session is closed".into()));
+        }
+        match tokio::time::timeout(Duration::from_secs(30), response).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ConnectError::General(
+                "connect session closed while dialing".into(),
+            )),
+            Err(_) => Err(ConnectError::Unreachable(
+                "relay did not answer the connect request within 30s".into(),
+            )),
+        }
+    }
+
+    /// Stop the session and wait for its reconnect task.
+    pub async fn shutdown(&self) {
+        let _ = self.stop.send(true);
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+}
+
+async fn proxy_session_loop(
+    ws_url: String,
+    token: Option<String>,
+    policy: ReconnectPolicy,
+    mut dial_rx: mpsc::Receiver<DialRequest>,
+    events: mpsc::Sender<ClientEvent>,
+    stop: watch::Receiver<bool>,
+) {
+    let mut tunnels: Vec<LocalTunnel> = Vec::new();
+    let notice_seen = Arc::new(StdMutex::new(HashSet::new()));
+    let mut attempt: u32 = 0;
+    let mut reconnects: u32 = 0;
+
+    loop {
+        attempt += 1;
+        let _ = events.send(ClientEvent::Connecting { attempt }).await;
+        let shutdown = wait_for_stop(stop.clone());
+        tokio::pin!(shutdown);
+        let attempt_result = connect_session(
+            &ws_url,
+            token.as_deref(),
+            &mut tunnels,
+            &notice_seen,
+            &events,
+            &mut shutdown,
+        )
+        .await;
+
+        match attempt_result {
+            Ok(parts) => {
+                reconnects = 0;
+                match run_proxy_session(parts, &mut dial_rx, &events, &mut shutdown).await {
+                    SessionEnd::Shutdown => return,
+                    SessionEnd::Lost(reason) => {
+                        let _ = events.send(ClientEvent::Disconnected { reason }).await;
+                    }
+                }
+            }
+            Err(AttemptError::Shutdown) => return,
+            Err(AttemptError::Fatal(message)) => {
+                let _ = events.send(ClientEvent::Fatal { message }).await;
+                return;
+            }
+            Err(AttemptError::Retry(reason)) => {
+                let _ = events.send(ClientEvent::Disconnected { reason }).await;
+            }
+        }
+
+        reconnects += 1;
+        if reconnects > policy.max_attempts {
+            let _ = events
+                .send(ClientEvent::Fatal {
+                    message: format!(
+                        "relay unreachable after {} reconnect attempts; check that the relay                          is running and reachable at {ws_url}",
+                        policy.max_attempts
+                    ),
+                })
+                .await;
+            return;
+        }
+        let delay = policy.delay(reconnects);
+        tokio::select! {
+            _ = wait_for_stop(stop.clone()) => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+async fn wait_for_stop(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn run_proxy_session<S>(
+    parts: SessionParts,
+    dial_rx: &mut mpsc::Receiver<DialRequest>,
+    events: &mpsc::Sender<ClientEvent>,
+    shutdown: &mut S,
+) -> SessionEnd
+where
+    S: Future + Unpin,
+{
+    let SessionParts {
+        mux,
+        mut incoming,
+        mut control,
+        closer,
+    } = parts;
+
+    let outcome = tokio::select! {
+        _ = &mut *shutdown => SessionEnd::Shutdown,
+        end = &mut control => end.unwrap_or_else(|error| {
+            SessionEnd::Lost(format!("control task failed: {error}"))
+        }),
+        _ = drain_incoming(&mut incoming) => {
+            SessionEnd::Lost("relay closed the session".into())
+        },
+        _ = serve_dials(mux.clone(), dial_rx, events.clone()) => {
+            SessionEnd::Lost("dial channel closed".into())
+        },
+    };
+
+    closer.close();
+    if matches!(outcome, SessionEnd::Shutdown) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), mux.closed()).await;
+    }
+    control.abort();
+    outcome
+}
+
+async fn serve_dials(
+    mux: Mux,
+    dial_rx: &mut mpsc::Receiver<DialRequest>,
+    _events: mpsc::Sender<ClientEvent>,
+) {
+    while let Some(request) = dial_rx.recv().await {
+        let mux = mux.clone();
+        tokio::spawn(async move {
+            let result = open_connect_stream(&mux, &request.target).await;
+            let _ = request.reply.send(result);
+        });
+    }
+}
+
+async fn open_connect_stream(mux: &Mux, target: &str) -> Result<MuxStream, ConnectError> {
+    let mut stream = mux
+        .open()
+        .await
+        .map_err(|error| ConnectError::General(format!("session is unavailable: {error}")))?;
+    write_frame(
+        &mut stream,
+        &StreamOpen::Connect {
+            target: target.to_owned(),
+        },
+    )
+    .await
+    .map_err(|error| ConnectError::General(format!("could not send connect request: {error}")))?;
+    let reply = match read_frame::<_, ConnectReply>(&mut stream).await {
+        Ok(Some(reply)) => reply,
+        Ok(None) => {
+            return Err(ConnectError::General(
+                "relay closed the connect stream".into(),
+            ))
+        }
+        Err(error) => {
+            return Err(ConnectError::General(format!(
+                "invalid connect reply: {error}"
+            )))
+        }
+    };
+    if !reply.ok {
+        let message = reply
+            .error
+            .unwrap_or_else(|| "relay refused the connection".into());
+        return Err(classify_relay_connect_error(&message));
+    }
+    Ok(stream)
+}
+
+fn classify_relay_connect_error(message: &str) -> ConnectError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("not allowed")
+        || lower.contains("allow")
+        || lower.contains("disabled")
+        || lower.contains("denied")
+    {
+        ConnectError::Denied(message.to_owned())
+    } else if lower.contains("could not connect")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("refused")
+        || lower.contains("unreachable")
+        || lower.contains("resolve")
+    {
+        ConnectError::Unreachable(message.to_owned())
+    } else {
+        ConnectError::General(message.to_owned())
     }
 }
 

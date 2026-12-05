@@ -9,6 +9,14 @@
 
 relay: default
 
+# Optional local forward proxy (SOCKS5 + HTTP) that egresses through the relay.
+# The relay's RAILGATE_CONNECT_ALLOW and scoped-token connect_allow still apply.
+# proxy:
+#   socks5: 127.0.0.1:1080
+#   http: 127.0.0.1:8080
+#   auth: "user:pass"       # SOCKS5 user/pass; omit for no-auth
+#   allow_lan: false        # required for non-loopback binds
+
 tunnels:
   # Public HTTP: https://app.<base-domain> (or a /_t/app/ path URL when the
   # relay has no wildcard certificate).
