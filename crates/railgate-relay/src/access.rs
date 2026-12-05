@@ -380,6 +380,7 @@ impl AccessPolicy {
         headers: &HeaderMap,
         peer: Option<std::net::SocketAddr>,
         trusted_proxy: bool,
+        metrics: &crate::metrics::Metrics,
     ) -> Option<Response<RespBody>> {
         if self.is_empty() {
             return None;
@@ -389,7 +390,10 @@ impl AccessPolicy {
             let ip = client_ip(headers, peer, trusted_proxy);
             match ip {
                 Some(ip) if self.allow_ips.iter().any(|cidr| cidr.contains(ip)) => {}
-                _ => return Some(error_response(StatusCode::FORBIDDEN, "Forbidden\n")),
+                _ => {
+                    metrics.auth_failure(crate::metrics::AuthFailure::Ip);
+                    return Some(error_response(StatusCode::FORBIDDEN, "Forbidden\n"));
+                }
             }
         }
 
@@ -398,6 +402,7 @@ impl AccessPolicy {
                 .map(|provided| hash_bytes(provided.as_bytes()).ct_eq(expected).into())
                 .unwrap_or(false);
             if !ok {
+                metrics.auth_failure(crate::metrics::AuthFailure::Basic);
                 let mut response = error_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
                 response.headers_mut().insert(
                     WWW_AUTHENTICATE,

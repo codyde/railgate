@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::access::{AccessPolicy, Principal, TokenSet};
 use crate::config::RelayConfig;
+use crate::metrics::Metrics;
 use crate::peers::PeerRegistry;
 use crate::pool::Pool;
 use crate::store::{now_ms, StoreHandle};
@@ -108,6 +109,7 @@ pub(crate) struct RelayState {
     pub(crate) store: StoreHandle,
     pub(crate) tokens: TokenSet,
     pub(crate) peers: Option<Arc<PeerRegistry>>,
+    pub(crate) metrics: Arc<Metrics>,
     /// Serializes name allocation/insertion across sessions.
     pub(crate) register_lock: Mutex<()>,
     /// Dynamic requests currently in flight, for graceful drain.
@@ -132,6 +134,7 @@ impl RelayState {
             store,
             tokens,
             peers,
+            metrics: Arc::new(Metrics::new()),
             register_lock: Mutex::new(()),
             inflight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -146,6 +149,13 @@ impl RelayState {
 
     pub(crate) fn is_open(&self) -> bool {
         self.tokens.is_open()
+    }
+
+    pub(crate) fn replica_label(&self) -> String {
+        self.peers
+            .as_ref()
+            .map(|peers| peers.local_label())
+            .unwrap_or_else(|| "local".to_string())
     }
 
     pub(crate) fn tunnel(&self, name: &str) -> Option<Arc<Tunnel>> {

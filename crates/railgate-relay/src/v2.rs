@@ -385,6 +385,7 @@ async fn run_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let _session_guard = state.metrics.session(crate::metrics::Protocol::V2);
     let (sink, mut stream) = ws.split();
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Ctl>();
     let (frame_tx, frame_rx) = mpsc::channel::<V2Frame>(WRITER_QUEUE);
@@ -1007,6 +1008,25 @@ pub(crate) async fn forward(
         path_prefix,
     } = req;
 
+    let started = std::time::Instant::now();
+    let metrics = state.metrics.clone();
+    let access_log = if state.cfg.access_log_json {
+        Some(V2AccessLog {
+            tunnel: tunnel.name.clone(),
+            method: method.as_str().to_string(),
+            path: path.clone(),
+            client_ip: peer.map(|addr| addr.ip().to_string()),
+            replica: state.replica_label(),
+        })
+    } else {
+        None
+    };
+    let bytes_in = headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+
     if let Some(upgrade) = on_upgrade {
         return upgrade_visitor(state, tunnel, conn, path, headers, upgrade).await;
     }
@@ -1110,6 +1130,13 @@ pub(crate) async fn forward(
         pending: pending.clone(),
         conn,
         html: html_prefix.map(path_mode::HtmlRewrite::new),
+        started,
+        status: status.as_u16(),
+        bytes_in,
+        bytes_out: 0,
+        done: false,
+        metrics,
+        access_log,
         _pending: pending_guard,
         _inflight: inflight,
         _pump: pump,
@@ -1182,9 +1209,52 @@ struct V2Body {
     conn: Arc<V2Conn>,
     /// Streaming path-mode HTML rewriter, when this response is HTML.
     html: Option<path_mode::HtmlRewrite>,
+    started: std::time::Instant,
+    status: u16,
+    bytes_in: u64,
+    bytes_out: u64,
+    done: bool,
+    metrics: Arc<crate::metrics::Metrics>,
+    access_log: Option<V2AccessLog>,
     _pending: PendingGuard,
     _inflight: InflightGuard,
     _pump: tokio::task::JoinHandle<()>,
+}
+
+struct V2AccessLog {
+    tunnel: String,
+    method: String,
+    path: String,
+    client_ip: Option<String>,
+    replica: String,
+}
+
+impl V2Body {
+    fn complete(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let duration = self.started.elapsed().as_secs_f64();
+        self.metrics
+            .record_http(self.status, duration, self.bytes_in, self.bytes_out);
+        if let Some(context) = &self.access_log {
+            println!(
+                "{}",
+                crate::metrics::access_log_json(
+                    &context.tunnel,
+                    &context.method,
+                    &context.path,
+                    self.status,
+                    duration * 1000.0,
+                    self.bytes_in,
+                    self.bytes_out,
+                    context.client_ip.as_deref(),
+                    &context.replica,
+                )
+            );
+        }
+    }
 }
 
 impl Drop for V2Body {
@@ -1197,6 +1267,13 @@ impl Drop for V2Body {
             .unwrap_or(true);
         if !finished {
             self.pending.client_gone();
+        }
+        if !self.done {
+            self.metrics.record_http_error(
+                self.started.elapsed().as_secs_f64(),
+                self.bytes_in,
+                self.bytes_out,
+            );
         }
     }
 }
@@ -1252,17 +1329,21 @@ impl Body for V2Body {
                         // the next upstream chunk.
                         continue;
                     }
+                    this.bytes_out += rewritten.len() as u64;
                     return Poll::Ready(Some(Ok(Frame::data(rewritten))));
                 }
+                this.bytes_out += next.len() as u64;
                 return Poll::Ready(Some(Ok(Frame::data(next))));
             }
 
             if finished {
                 if let Some(html) = this.html.as_mut() {
                     if let Some(tail) = html.finish() {
+                        this.bytes_out += tail.len() as u64;
                         return Poll::Ready(Some(Ok(Frame::data(tail))));
                     }
                 }
+                this.complete();
                 return Poll::Ready(None);
             }
         }

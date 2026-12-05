@@ -497,6 +497,16 @@ pub(crate) async fn proxy(
     peer: &str,
     forward: PeerForward,
 ) -> Response<RespBody> {
+    let metrics = state.metrics.clone();
+    let response = proxy_inner(state, peer, forward).await;
+    let status = response.status();
+    metrics.peer_forward(
+        status.is_success() || status.is_redirection() || status == StatusCode::SWITCHING_PROTOCOLS,
+    );
+    response
+}
+
+async fn proxy_inner(state: SharedState, peer: &str, forward: PeerForward) -> Response<RespBody> {
     if forward.headers.contains_key(HOP_HEADER) {
         return plain(
             StatusCode::BAD_GATEWAY,

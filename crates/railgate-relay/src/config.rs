@@ -24,6 +24,12 @@ pub struct RelayConfig {
     /// This replica's public base URL (`RAILGATE_SELF_ADDR`), used to exclude
     /// self from a peer list.
     pub self_addr: Option<String>,
+    /// Serve `/_railgate/metrics` without a bearer token
+    /// (`RAILGATE_METRICS_PUBLIC=1`).
+    pub metrics_public: bool,
+    /// Print one JSON access log line per completed HTTP exchange
+    /// (`RAILGATE_ACCESS_LOG=json`).
+    pub access_log_json: bool,
     /// Public host tunnels are served under, e.g. `tunnels.example.com` or
     /// `localhost:3000`.
     pub base_domain: String,
@@ -59,6 +65,8 @@ impl Default for RelayConfig {
             peers_dns: None,
             peer_secret: None,
             self_addr: None,
+            metrics_public: false,
+            access_log_json: false,
             base_domain: "localhost:3000".to_string(),
             protocol: "http".to_string(),
             max_body_bytes: 100 * 1024 * 1024,
@@ -146,6 +154,10 @@ impl RelayConfig {
             peers_dns: env_string("RAILGATE_PEERS_DNS"),
             peer_secret: env_string("RAILGATE_PEER_SECRET"),
             self_addr: env_string("RAILGATE_SELF_ADDR"),
+            metrics_public: env_bool("RAILGATE_METRICS_PUBLIC").unwrap_or(false),
+            access_log_json: env_string("RAILGATE_ACCESS_LOG")
+                .map(|value| value.eq_ignore_ascii_case("json"))
+                .unwrap_or(false),
             base_domain,
             protocol,
             max_body_bytes,

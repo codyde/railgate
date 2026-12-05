@@ -199,6 +199,20 @@ async fn route(
         return crate::peers::handle_internal(&state, &parts.method, &path, &parts.headers).await;
     }
 
+    // Prometheus text exposition.
+    if path == crate::metrics::METRICS_PATH {
+        if !state.cfg.metrics_public && authenticate(&state, &parts.headers).is_none() {
+            return text_response(StatusCode::UNAUTHORIZED, "Unauthorized\n");
+        }
+        let body = crate::metrics::render(&state);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+            .header(SERVER, crate::SERVER_HEADER)
+            .body(body::full(Bytes::from(body)))
+            .expect("metrics response");
+    }
+
     // 1. Relay identity.
     if path == WHOAMI_PATH {
         if authenticate(&state, &parts.headers).is_none() {
@@ -480,7 +494,13 @@ fn json_response(status: StatusCode, value: serde_json::Value) -> Response<RespB
 }
 
 fn authenticate(state: &RelayState, headers: &HeaderMap) -> Option<std::sync::Arc<Principal>> {
-    state.tokens.authenticate(headers)
+    let principal = state.tokens.authenticate(headers);
+    if principal.is_none() {
+        state
+            .metrics
+            .auth_failure(crate::metrics::AuthFailure::Token);
+    }
+    principal
 }
 
 /// Visitor address for logs/dashboard. Behind a trusted proxy (Railway), the

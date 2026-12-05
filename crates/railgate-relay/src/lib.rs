@@ -18,6 +18,7 @@ mod body;
 mod connect;
 mod dashboard;
 mod forward;
+mod metrics;
 mod path_mode;
 mod peers;
 mod pool;
