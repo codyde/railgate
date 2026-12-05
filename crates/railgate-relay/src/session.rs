@@ -404,6 +404,7 @@ async fn register_tunnels(
             RouteKind::Http { .. } => None,
         };
         let tcp_port = tcp_binding.as_ref().map(|(_, port)| *port);
+        let tcp_addr = tcp_port.map(|port| format!("{}:{}", tcp::public_host(&state.cfg), port));
 
         let created_at = now_ms();
         let record_id = state
@@ -420,6 +421,7 @@ async fn register_tunnels(
             v2: None,
             session: Arc::downgrade(session),
             client_ip: session.peer.clone(),
+            tcp_addr: tcp_addr.clone(),
             pool: Arc::new(Pool::new()),
             record_id,
             created_at,
@@ -441,12 +443,8 @@ async fn register_tunnels(
             tcp::spawn(tunnel, listener);
         }
 
-        let (url, path_url, tcp_addr) = match tcp_port {
-            Some(port) => (
-                None,
-                None,
-                Some(format!("{}:{}", tcp::public_host(&state.cfg), port)),
-            ),
+        let (url, path_url) = match tcp_port {
+            Some(_) => (None, None),
             None => (
                 Some(format!(
                     "{}://{}.{}",
@@ -456,7 +454,6 @@ async fn register_tunnels(
                     "{}://{}/_t/{}",
                     state.cfg.protocol, state.cfg.base_domain, name
                 )),
-                None,
             ),
         };
         outcome.registered.push(RegisteredTunnel {

@@ -323,7 +323,10 @@ async fn serves_dashboard_and_tunnels_api() {
     let (status, headers, body) =
         http_request(relay.port, &relay.base_domain, Method::GET, "/", None).await;
     assert_eq!(status, 200);
-    assert!(String::from_utf8_lossy(&body).contains("<title>railgate</title>"));
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("<title>railgate</title>"));
+    assert!(html.contains("Requests / Conns"));
+    assert!(html.contains("tcpAddr"));
     assert_eq!(
         headers.get("server").unwrap().to_str().unwrap(),
         format!("railgate/{}", env!("CARGO_PKG_VERSION"))
@@ -348,6 +351,7 @@ async fn serves_dashboard_and_tunnels_api() {
     assert_eq!(active.len(), 1);
     assert_eq!(active[0]["subdomain"], "dash");
     assert_eq!(active[0]["kind"], "http");
+    assert!(active[0].get("tcpAddr").is_none());
     assert_eq!(active[0]["requestCount"], 1);
     assert!(active[0]["url"].as_str().unwrap().contains("dash."));
     assert!(active[0]["wsConnections"].is_number());
