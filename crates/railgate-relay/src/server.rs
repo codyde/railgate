@@ -1,0 +1,503 @@
+//! The relay's HTTP/1.1 server: routing, dashboard, auth and upgrades.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, REFERER, SEC_WEBSOCKET_ACCEPT,
+    SEC_WEBSOCKET_KEY, UPGRADE,
+};
+use http::{HeaderMap, Request, Response, StatusCode, Uri};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use railgate_proto::{
+    WsByteStream, DASHBOARD_SUBDOMAIN, TUNNELS_API_PATH, V2_CONNECT_PATH, V3_CONNECT_PATH,
+    WHOAMI_PATH,
+};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::WebSocketStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::body::{self, RespBody};
+use crate::config::RelayConfig;
+use crate::dashboard::{ActiveTunnelView, DashboardData, HistoricTunnelView, DASHBOARD_HTML};
+use crate::forward::{self, text_response, ForwardRequest};
+use crate::session;
+use crate::state::{RelayState, SharedState};
+use crate::store::StoreHandle;
+
+/// Serve until the process ends (or the listener fails permanently).
+pub async fn serve(listener: TcpListener, cfg: RelayConfig) -> anyhow::Result<()> {
+    serve_with_shutdown(listener, cfg, std::future::pending::<()>()).await
+}
+
+/// Serve until `shutdown` resolves, then drain in-flight requests (up to 5s),
+/// close sessions, and flush history — the equivalent of the Node relay's
+/// `close()`.
+pub async fn serve_with_shutdown<F>(
+    listener: TcpListener,
+    cfg: RelayConfig,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let store = StoreHandle::open(cfg.db_path.as_deref());
+    let state = Arc::new(RelayState::new(cfg, store));
+
+    tracing::info!(
+        base_domain = %state.cfg.base_domain,
+        protocol = %state.cfg.protocol,
+        open_mode = state.cfg.open_mode(),
+        "railgate relay listening"
+    );
+
+    let mut shutdown = std::pin::pin!(shutdown);
+    let mut connections = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = state.shutdown.cancelled() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        let state = state.clone();
+                        connections.spawn(async move {
+                            serve_connection(state, stream, peer).await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+
+    // Stop accepting and refuse new forwarded requests while draining.
+    state.shutting_down.store(true, Ordering::SeqCst);
+    drop(listener);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while state.inflight.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    state.close_all_sessions("relay shutting down");
+
+    let grace = tokio::time::Instant::now() + Duration::from_millis(500);
+    while !connections.is_empty() && tokio::time::Instant::now() < grace {
+        tokio::select! {
+            _ = connections.join_next() => {}
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+
+    state.store.dispose().await;
+    tracing::info!("railgate relay stopped");
+    Ok(())
+}
+
+/// A handle to a relay running on a spawned task.
+pub struct RelayHandle {
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl RelayHandle {
+    /// Start a relay on `listener` in a new task.
+    pub fn spawn(listener: TcpListener, cfg: RelayConfig) -> Self {
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let task = tokio::spawn(async move {
+            serve_with_shutdown(listener, cfg, token.cancelled_owned()).await
+        });
+        Self { shutdown, task }
+    }
+
+    /// Cloneable token; cancelling it starts the graceful shutdown.
+    pub fn token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Gracefully drain and wait for the server task.
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        self.shutdown.cancel();
+        join(self.task).await
+    }
+
+    /// Wait for the server to stop on its own.
+    pub async fn wait(self) -> anyhow::Result<()> {
+        join(self.task).await
+    }
+}
+
+async fn join(task: tokio::task::JoinHandle<anyhow::Result<()>>) -> anyhow::Result<()> {
+    match task.await {
+        Ok(result) => result,
+        Err(err) => Err(anyhow::anyhow!("relay task failed: {err}")),
+    }
+}
+
+async fn serve_connection(state: SharedState, stream: tokio::net::TcpStream, peer: SocketAddr) {
+    let service = service_fn(move |req: Request<Incoming>| {
+        let state = state.clone();
+        async move { Ok::<_, Infallible>(route(state, req, peer).await) }
+    });
+    let connection = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    if let Err(err) = connection.await {
+        tracing::debug!(error = %err, "visitor connection ended");
+    }
+}
+
+async fn route(
+    state: SharedState,
+    mut req: Request<Incoming>,
+    peer: SocketAddr,
+) -> Response<RespBody> {
+    let path = req.uri().path().to_string();
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let is_upgrade = req.headers().contains_key(UPGRADE);
+    let on_upgrade = if is_upgrade {
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
+    };
+    let (parts, body) = req.into_parts();
+
+    // 1. Relay identity.
+    if path == WHOAMI_PATH {
+        if !authorized(&state, &parts.headers) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "ok": false, "error": "Invalid token" }),
+            );
+        }
+        return json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "baseDomain": state.cfg.base_domain,
+                "protocol": state.cfg.protocol,
+                "protocolVersion": 2,
+                "protocolVersions": [2, 3],
+                "openMode": state.cfg.open_mode(),
+            }),
+        );
+    }
+
+    // 2. Tunnel control WebSocket.
+    if path == V3_CONNECT_PATH {
+        if !authorized(&state, &parts.headers) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "ok": false, "error": "Invalid token" }),
+            );
+        }
+        return accept_v3(state, parts.headers, on_upgrade, peer).await;
+    }
+    if path == V2_CONNECT_PATH {
+        return text_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "Protocol v2 is not supported by this relay build\n",
+        );
+    }
+
+    // 3. Subdomain, then path mode.
+    let query = parts
+        .uri
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+
+    let mut target: Option<(String, String, Option<String>)> = None;
+    if let Some(name) = extract_subdomain(&host, &state.cfg.base_domain) {
+        target = Some((name, format!("{path}{query}"), None));
+    } else if let Some((name, tail)) = match_path_mode(&path) {
+        target = Some((
+            name.clone(),
+            format!("{tail}{query}"),
+            Some(format!("/_t/{name}")),
+        ));
+    }
+
+    if let Some((name, forward_path, path_prefix)) = target {
+        // The reserved dashboard subdomain always serves the dashboard.
+        if name == DASHBOARD_SUBDOMAIN {
+            if path == TUNNELS_API_PATH {
+                return tunnels_api(&state).await;
+            }
+            return dashboard_page();
+        }
+
+        let Some(tunnel) = state.tunnel(&name) else {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("No tunnel found for subdomain: {name}\n"),
+            );
+        };
+        if !tunnel.is_live() {
+            state.retire_tunnel(&tunnel, "disconnected");
+            return text_response(StatusCode::BAD_GATEWAY, "Tunnel client disconnected\n");
+        }
+        if state.shutting_down.load(Ordering::SeqCst) {
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "Relay shutting down\n");
+        }
+
+        let forwarded = ForwardRequest {
+            method: parts.method,
+            path: forward_path,
+            headers: parts.headers,
+            body,
+            on_upgrade,
+            peer: Some(peer),
+            path_prefix,
+        };
+        return forward::forward(state, tunnel, forwarded).await;
+    }
+
+    // 4. Base host.
+    if path == "/" {
+        return dashboard_page();
+    }
+    if path == TUNNELS_API_PATH {
+        return tunnels_api(&state).await;
+    }
+    notify_prefix_escape(&state, &parts.headers, &format!("{path}{query}"));
+    text_response(StatusCode::OK, "railgate relay server\n")
+}
+
+async fn accept_v3(
+    state: SharedState,
+    headers: HeaderMap,
+    on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    peer: SocketAddr,
+) -> Response<RespBody> {
+    let Some(key) = headers
+        .get(SEC_WEBSOCKET_KEY)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+    else {
+        return text_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key\n");
+    };
+    let Some(upgrade) = on_upgrade else {
+        return text_response(
+            StatusCode::UPGRADE_REQUIRED,
+            "Expected a WebSocket upgrade\n",
+        );
+    };
+    let accept = derive_accept_key(key.as_bytes());
+    let client_ip = effective_client_ip(&state, &headers, peer);
+
+    tokio::spawn(async move {
+        match upgrade.await {
+            Ok(upgraded) => {
+                let stream =
+                    WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
+                        .await;
+                session::run_session(state, WsByteStream::new(stream), Some(client_ip)).await;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "v3 websocket upgrade failed");
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(CONNECTION, "upgrade")
+        .header(UPGRADE, "websocket")
+        .header(SEC_WEBSOCKET_ACCEPT, accept)
+        .body(body::empty())
+        .expect("101 response")
+}
+
+fn dashboard_page() -> Response<RespBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(body::full(DASHBOARD_HTML))
+        .expect("dashboard response")
+}
+
+async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
+    let history = state.store.recent_closed(100).await;
+
+    let mut active: Vec<ActiveTunnelView> = {
+        let map = state.tunnels.read().unwrap();
+        map.values()
+            .map(|tunnel| ActiveTunnelView {
+                subdomain: tunnel.name.clone(),
+                url: format!(
+                    "{}://{}.{}",
+                    state.cfg.protocol, tunnel.name, state.cfg.base_domain
+                ),
+                client_ip: tunnel.client_ip.clone(),
+                opened_at: tunnel.created_at,
+                request_count: tunnel.request_count.load(Ordering::Relaxed),
+                ws_connections: tunnel.ws_connections.load(Ordering::Relaxed),
+                pending_requests: tunnel.pending_requests.load(Ordering::Relaxed),
+            })
+            .collect()
+    };
+    active.sort_by(|a, b| a.subdomain.cmp(&b.subdomain));
+
+    let data = DashboardData {
+        base_domain: state.cfg.base_domain.clone(),
+        protocol: state.cfg.protocol.clone(),
+        open_mode: state.cfg.open_mode(),
+        durable_history: state.store.durable(),
+        active,
+        history: history
+            .into_iter()
+            .map(|record| HistoricTunnelView {
+                subdomain: record.subdomain,
+                client_ip: record.client_ip,
+                opened_at: record.opened_at,
+                closed_at: record.closed_at,
+                request_count: record.request_count,
+                close_reason: record.close_reason,
+            })
+            .collect(),
+    };
+
+    let bytes = serde_json::to_vec(&data).unwrap_or_default();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .body(body::full(Bytes::from(bytes)))
+        .expect("api response")
+}
+
+fn json_response(status: StatusCode, value: serde_json::Value) -> Response<RespBody> {
+    let bytes = serde_json::to_vec(&value).unwrap_or_default();
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body::full(Bytes::from(bytes)))
+        .expect("json response")
+}
+
+fn authorized(state: &RelayState, headers: &HeaderMap) -> bool {
+    let Some(expected) = &state.cfg.token else {
+        return true;
+    };
+    let Some(provided) = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    token_matches(provided, expected)
+}
+
+/// Constant-time token compare. Both sides are hashed first so the token
+/// length does not leak through timing.
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let provided = Sha256::digest(provided.as_bytes());
+    let expected = Sha256::digest(expected.as_bytes());
+    provided.ct_eq(&expected).into()
+}
+
+/// Visitor address for logs/dashboard. Behind a trusted proxy (Railway), the
+/// first `X-Forwarded-For` hop is the real client.
+fn effective_client_ip(state: &RelayState, headers: &HeaderMap, peer: SocketAddr) -> String {
+    if state.cfg.trusted_proxy {
+        if let Some(first) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|xff| xff.split(',').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return first.to_string();
+        }
+    }
+    peer.ip().to_string()
+}
+
+fn extract_subdomain(host: &str, base_domain: &str) -> Option<String> {
+    let hostname = host.split(':').next().unwrap_or("");
+    let base = base_domain.split(':').next().unwrap_or("");
+    if base.is_empty() {
+        return None;
+    }
+    let suffix = format!(".{base}");
+    let prefix = hostname.strip_suffix(&suffix)?;
+    if prefix.is_empty() || prefix.contains('.') {
+        return None;
+    }
+    Some(prefix.to_string())
+}
+
+/// `/_t/<name>(/...)?` → (`name`, forwarded tail).
+fn match_path_mode(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/_t/")?;
+    let mut parts = rest.splitn(2, '/');
+    let name = parts.next().unwrap_or("");
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    let tail = match parts.next() {
+        Some(rest) => format!("/{rest}"),
+        None => "/".to_string(),
+    };
+    Some((name.to_string(), tail))
+}
+
+/// Warn a tunnel once per session when a request escaped its path prefix,
+/// matching `notifyPrefixEscape` in `relay/src/server.ts`.
+fn notify_prefix_escape(state: &RelayState, headers: &HeaderMap, request_path: &str) {
+    let Some(referer) = headers.get(REFERER).and_then(|value| value.to_str().ok()) else {
+        return;
+    };
+    let Ok(uri) = referer.parse::<Uri>() else {
+        return;
+    };
+    let Some((name, _)) = match_path_mode(uri.path()) else {
+        return;
+    };
+    let Some(tunnel) = state.tunnel(&name) else {
+        return;
+    };
+    if tunnel.warned_path_leak.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let message = format!(
+        "A request to \"{request_path}\" escaped the tunnel path prefix (likely a URL built in JavaScript, e.g. fetch() or WebSocket). Apps that construct absolute URLs in JS need a dedicated subdomain — run `railgate domain add`."
+    );
+    let _ = tunnel
+        .control_tx
+        .try_send(railgate_proto::RelayControl::Notice {
+            message,
+            code: Some("path-escape".to_string()),
+        });
+}

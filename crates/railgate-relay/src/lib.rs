@@ -1,1 +1,27 @@
-//! TODO
+//! railgate relay: the server side of a self-hostable localhost tunnel.
+//!
+//! Public surface:
+//! * [`RelayConfig`] — environment-configured relay settings.
+//! * [`serve`] / [`serve_with_shutdown`] — run on a pre-bound
+//!   [`tokio::net::TcpListener`].
+//! * [`RelayHandle`] — spawn a relay and shut it down gracefully.
+//!
+//! The wire contract lives in `railgate-proto`; this crate only consumes it.
+//! All tunnel traffic is multiplexed over one WebSocket per session (yamux),
+//! with per-tunnel HTTP/1.1 connection pooling and end-to-end backpressure.
+
+pub mod config;
+pub mod store;
+
+mod body;
+mod dashboard;
+mod forward;
+mod path_mode;
+mod pool;
+mod server;
+mod session;
+mod state;
+
+pub use config::RelayConfig;
+pub use server::{serve, serve_with_shutdown, RelayHandle};
+pub use store::TunnelRecord;
