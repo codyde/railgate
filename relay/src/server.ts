@@ -16,6 +16,9 @@ import {
   encodeBinaryFrame,
   decodeBinaryFrame,
   streamBodyFrames,
+  underlyingSocket,
+  pauseReadable,
+  resumeReadable,
   rewriteLocation,
   rewriteSetCookieHeader,
   rewriteHtmlPaths,
@@ -61,12 +64,17 @@ export interface Relay {
   httpServer: Server;
   /** Number of currently-registered tunnels (handy for tests/metrics). */
   tunnelCount(): number;
+  /** Bytes queued in visitor responses that are waiting on a slow reader.
+   * Exposed for tests and backpressure diagnostics; should stay bounded. */
+  pendingBufferedBytes(): number;
   close(): Promise<void>;
 }
 
 // ── Tunnel registry ──
 
 interface PendingResponse {
+  /** The visitor's request; paused when the CLI's local app writes slowly. */
+  req: IncomingMessage;
   res: ServerResponse;
   headTimer: ReturnType<typeof setTimeout> | null;
   headReceived: boolean;
@@ -76,16 +84,28 @@ interface PendingResponse {
   collectHtml: boolean;
   htmlChunks: Buffer[];
   htmlBytes: number;
+  /** True between sending flow-pause and sending the matching flow-resume. */
+  flowPaused: boolean;
+  /** Attached to `res` while waiting for a slow visitor to drain. */
+  flowDrainListener?: () => void;
 }
 
 /** Stop buffering HTML for rewriting past this size and pass it through. */
 const HTML_REWRITE_CAP = 8 * 1024 * 1024;
+
+/** Pause proxied visitor WebSockets once the control socket has this much
+ * queued data. The control socket is shared, so this bounds memory for a slow
+ * tunnel client instead of letting its send queue grow without limit. */
+const WS_PROXY_HIGH_WATER_MARK = 1024 * 1024;
 
 interface Tunnel {
   subdomain: string;
   ws: WebSocket;
   pendingRequests: Map<string, PendingResponse>;
   wsConnections: Map<string, WebSocket>;
+  /** Visitor sockets paused because the control socket is backed up; resumed
+   * together when the control socket emits 'drain'. */
+  pausedVisitorSockets: Set<NodeJS.ReadWriteStream>;
   /** Set once we've warned this client that requests are escaping the path
    * prefix, so the advisory is sent only once per session. */
   warnedPathLeak: boolean;
@@ -178,6 +198,58 @@ export function createRelay(options: RelayOptions): Relay {
 
   function sendControl(ws: WebSocket, msg: ServerMessage): void {
     if (ws.readyState === WS_READY_OPEN) ws.send(serializeMessage(msg));
+  }
+
+  /** Drop any pending flow-control listener so a completed response cannot
+   * send a late flow-resume. */
+  function clearFlowListener(pending: PendingResponse): void {
+    if (pending.flowDrainListener) {
+      pending.res.removeListener("drain", pending.flowDrainListener);
+      pending.flowDrainListener = undefined;
+    }
+    pending.flowPaused = false;
+  }
+
+  /**
+   * Write a response-body frame toward the visitor. `res.write()` returning
+   * false means the visitor is reading slower than the tunnel can deliver, so
+   * ask the client (which owns the local app's response stream) to pause until
+   * the visitor drains. Flow messages are optional protocol-v2 additions; old
+   * clients ignore them.
+   */
+  function writeResponseBody(
+    tunnel: Tunnel,
+    id: string,
+    pending: PendingResponse,
+    payload: Buffer
+  ): void {
+    if (pending.res.writableEnded) return;
+    if (pending.res.write(payload)) return;
+    if (pending.flowPaused) return;
+
+    pending.flowPaused = true;
+    sendControl(tunnel.ws, { type: "flow-pause", id });
+
+    const onDrain = () => {
+      pending.flowDrainListener = undefined;
+      pending.flowPaused = false;
+      sendControl(tunnel.ws, { type: "flow-resume", id });
+    };
+    pending.flowDrainListener = onDrain;
+    pending.res.once("drain", onDrain);
+  }
+
+  /**
+   * If the shared control socket is backed up, pause the visitor socket feeding
+   * it. A single 'drain' listener per tunnel resumes every paused socket.
+   */
+  function pauseVisitorIfBackedUp(tunnel: Tunnel, userWs: WebSocket): void {
+    if (tunnel.ws.bufferedAmount <= WS_PROXY_HIGH_WATER_MARK) return;
+    const socket = underlyingSocket(userWs);
+    if (!socket || socket.destroyed) return;
+    if (tunnel.pausedVisitorSockets.has(socket)) return;
+    tunnel.pausedVisitorSockets.add(socket);
+    socket.pause();
   }
 
   /**
@@ -328,6 +400,7 @@ export function createRelay(options: RelayOptions): Relay {
     const headTimer = setTimeout(() => {
       const pending = tunnel.pendingRequests.get(requestId);
       if (!pending) return;
+      clearFlowListener(pending);
       tunnel.pendingRequests.delete(requestId);
       if (!res.headersSent) {
         res.writeHead(504, { "Content-Type": "text/plain" });
@@ -343,6 +416,7 @@ export function createRelay(options: RelayOptions): Relay {
     }, requestTimeoutMs);
 
     tunnel.pendingRequests.set(requestId, {
+      req,
       res,
       headTimer,
       headReceived: false,
@@ -350,11 +424,13 @@ export function createRelay(options: RelayOptions): Relay {
       collectHtml: false,
       htmlChunks: [],
       htmlBytes: 0,
+      flowPaused: false,
     });
 
     // End-user hung up before the response finished — tell the client to stop.
     res.on("close", () => {
       const pending = tunnel.pendingRequests.get(requestId);
+      if (pending) clearFlowListener(pending);
       if (pending && !res.writableEnded) {
         if (pending.headTimer) clearTimeout(pending.headTimer);
         tunnel.pendingRequests.delete(requestId);
@@ -385,6 +461,7 @@ export function createRelay(options: RelayOptions): Relay {
         onLimitExceeded: () => {
           const pending = tunnel.pendingRequests.get(requestId);
           if (pending && pending.headTimer) clearTimeout(pending.headTimer);
+          if (pending) clearFlowListener(pending);
           tunnel.pendingRequests.delete(requestId);
           if (!res.headersSent) {
             res.writeHead(413, { "Content-Type": "text/plain" });
@@ -471,9 +548,14 @@ export function createRelay(options: RelayOptions): Relay {
             Buffer.from(data as Buffer)
           )
         );
+        // If the tunnel control socket is backed up, stop reading this visitor
+        // socket at the TCP level until the control socket drains.
+        pauseVisitorIfBackedUp(tunnel, userWs);
       });
 
       userWs.on("close", (code, reason) => {
+        const socket = underlyingSocket(userWs);
+        if (socket) tunnel.pausedVisitorSockets.delete(socket);
         tunnel.wsConnections.delete(connId);
         const closeMsg: WsCloseMessage = {
           type: "ws-close",
@@ -485,6 +567,8 @@ export function createRelay(options: RelayOptions): Relay {
       });
 
       userWs.on("error", () => {
+        const socket = underlyingSocket(userWs);
+        if (socket) tunnel.pausedVisitorSockets.delete(socket);
         tunnel.wsConnections.delete(connId);
         userWs.close();
       });
@@ -498,12 +582,10 @@ export function createRelay(options: RelayOptions): Relay {
     let alive = true;
     const clientIp = clientIpOf(req);
 
-    const heartbeat = setInterval(() => {
-      if (ws.readyState === WS_READY_OPEN) {
-        ws.send(serializeMessage({ type: "ping" }));
-      }
-    }, HEARTBEAT_INTERVAL_MS);
-
+    // WebSocket ping/pong is the sole heartbeat: browsers and the `ws` client
+    // answer it automatically. The old JSON `ping` heartbeat duplicated it and
+    // made the relay send two liveness messages per interval. We still *reply*
+    // to a JSON ping on the CLI so old relays keep working.
     const wsPing = setInterval(() => {
       if (!alive) {
         ws.terminate();
@@ -530,11 +612,13 @@ export function createRelay(options: RelayOptions): Relay {
               if (pending.htmlBytes > HTML_REWRITE_CAP) {
                 // Too large to buffer — abandon rewriting and pass through.
                 pending.collectHtml = false;
-                for (const chunk of pending.htmlChunks) pending.res.write(chunk);
+                for (const chunk of pending.htmlChunks) {
+                  writeResponseBody(tunnel, id, pending, chunk);
+                }
                 pending.htmlChunks = [];
               }
             } else {
-              pending.res.write(payload);
+              writeResponseBody(tunnel, id, pending, payload);
             }
           }
         } else if (opcode === FRAME_WS_TEXT || opcode === FRAME_WS_BINARY) {
@@ -609,6 +693,7 @@ export function createRelay(options: RelayOptions): Relay {
             ws,
             pendingRequests: new Map(),
             wsConnections: new Map(),
+            pausedVisitorSockets: new Set(),
             warnedPathLeak: false,
             recordId,
             createdAt,
@@ -616,6 +701,17 @@ export function createRelay(options: RelayOptions): Relay {
             requestCount: 0,
           };
           tunnels.set(subdomain, tunnel);
+
+          // One drain listener per tunnel resumes every visitor socket that
+          // was paused because the control socket's send queue filled up.
+          const controlSocket = underlyingSocket(ws);
+          if (controlSocket) {
+            controlSocket.on("drain", () => {
+              if (!tunnel) return;
+              for (const socket of tunnel.pausedVisitorSockets) socket.resume();
+              tunnel.pausedVisitorSockets.clear();
+            });
+          }
 
           const url = `${protocol}://${subdomain}.${baseDomain}`;
           const pathUrl = `${protocol}://${baseDomain}/_t/${subdomain}`;
@@ -670,6 +766,7 @@ export function createRelay(options: RelayOptions): Relay {
           const pending = tunnel.pendingRequests.get(msg.id);
           if (pending) {
             tunnel.pendingRequests.delete(msg.id);
+            clearFlowListener(pending);
             if (!pending.res.writableEnded) {
               if (pending.collectHtml && pending.pathPrefix) {
                 const html = Buffer.concat(pending.htmlChunks);
@@ -687,6 +784,7 @@ export function createRelay(options: RelayOptions): Relay {
           if (pending) {
             if (pending.headTimer) clearTimeout(pending.headTimer);
             tunnel.pendingRequests.delete(msg.id);
+            clearFlowListener(pending);
             if (!pending.res.headersSent) {
               pending.res.writeHead(msg.status ?? 502, {
                 "Content-Type": "text/plain",
@@ -701,6 +799,23 @@ export function createRelay(options: RelayOptions): Relay {
 
         case "pong":
           break;
+
+        // Request-body backpressure: the CLI's local app is slow, so stop
+        // reading the visitor's upload until it drains. Unknown to old relays
+        // (ignored), which is safe — it only costs memory on that path.
+        case "flow-pause": {
+          if (!tunnel) return;
+          const pending = tunnel.pendingRequests.get(msg.id);
+          if (pending && !pending.req.destroyed) pauseReadable(pending.req);
+          break;
+        }
+
+        case "flow-resume": {
+          if (!tunnel) return;
+          const pending = tunnel.pendingRequests.get(msg.id);
+          if (pending && !pending.req.destroyed) resumeReadable(pending.req);
+          break;
+        }
 
         case "ws-opened":
           break;
@@ -728,7 +843,6 @@ export function createRelay(options: RelayOptions): Relay {
     });
 
     ws.on("close", () => {
-      clearInterval(heartbeat);
       clearInterval(wsPing);
       if (tunnel) {
         for (const [, pending] of tunnel.pendingRequests) {
@@ -741,6 +855,7 @@ export function createRelay(options: RelayOptions): Relay {
           }
         }
         tunnel.pendingRequests.clear();
+        tunnel.pausedVisitorSockets.clear();
         for (const [, conn] of tunnel.wsConnections) {
           conn.close(1001, "Tunnel disconnected");
         }
@@ -766,6 +881,16 @@ export function createRelay(options: RelayOptions): Relay {
   function pendingCount(): number {
     let n = 0;
     for (const tunnel of tunnels.values()) n += tunnel.pendingRequests.size;
+    return n;
+  }
+
+  function pendingBufferedBytes(): number {
+    let n = 0;
+    for (const tunnel of tunnels.values()) {
+      for (const pending of tunnel.pendingRequests.values()) {
+        n += pending.res.writableLength;
+      }
+    }
     return n;
   }
 
@@ -806,6 +931,7 @@ export function createRelay(options: RelayOptions): Relay {
   return {
     httpServer: server,
     tunnelCount: () => tunnels.size,
+    pendingBufferedBytes,
     close,
   };
 }
