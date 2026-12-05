@@ -1,0 +1,83 @@
+name: Rust CI
+
+# v2 Rust workspace CI. The existing Node CI lives in ci.yml and keeps running;
+# this workflow is additive.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: fmt / clippy / test (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      # The release binary and the relay feature are only exercised here so a
+      # broken `--features relay` build cannot reach the image/release jobs.
+      - name: Build railgate (relay feature)
+        run: cargo build --locked -p railgate --features relay
+
+  macos:
+    name: build (macos)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build workspace
+        run: cargo build --workspace --locked
+
+      - name: Build railgate (relay feature)
+        run: cargo build --locked -p railgate --features relay
+
+  node-plugin:
+    name: railway plugin (node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build @railgate/railway
+        run: npm run build --workspace=@railgate/railway
+
+      - name: Typecheck @railgate/railway
+        run: npm run typecheck --workspace=@railgate/railway
+
+      - name: Test (includes plugins/railway)
+        run: npm test

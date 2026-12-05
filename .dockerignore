@@ -11,3 +11,15 @@ node_modules
 
 # Not needed by the relay image
 cli
+
+# Rust build output (cargo-chef builds inside the image)
+target
+**/target
+
+# Not needed by any image build
+.github
+bench
+docs
+packaging
+plugins
+.dockerignore

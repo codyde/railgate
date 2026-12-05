@@ -1,0 +1,271 @@
+name: Release v2 (Rust)
+
+# Tags are deliberately `rust-v*` so this workflow never collides with the
+# existing Node `v*` release workflow in release.yml.
+#
+#   git tag rust-v0.7.0-alpha.1
+#   git push origin rust-v0.7.0-alpha.1
+#
+# Produces a DRAFT GitHub release, the relay multi-arch image (ghcr.io), and
+# npm package tarballs. Nothing is published to npm; see the disabled step in
+# the npm job.
+
+on:
+  push:
+    tags:
+      - "rust-v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-15
+            cross: false
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-15
+            cross: false
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            cross: false
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross (linux musl)
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          BINARY=( -p railgate --features relay )
+          PLUGINS=( -p railgate-cloudflare -p railgate-namecheap )
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            cross build --release --locked --target "${{ matrix.target }}" "${BINARY[@]}"
+            cross build --release --locked --target "${{ matrix.target }}" "${PLUGINS[@]}"
+          else
+            cargo build --release --locked --target "${{ matrix.target }}" "${BINARY[@]}"
+            cargo build --release --locked --target "${{ matrix.target }}" "${PLUGINS[@]}"
+          fi
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#rust-v}"
+          TARGET="${{ matrix.target }}"
+          STAGE="$RUNNER_TEMP/railgate-$VERSION-$TARGET"
+          mkdir -p "$STAGE"
+
+          SUFFIX=""
+          if [[ "$TARGET" == *windows* ]]; then SUFFIX=".exe"; fi
+          for bin in railgate railgate-cloudflare railgate-namecheap; do
+            cp "target/$TARGET/release/$bin$SUFFIX" "$STAGE/"
+          done
+          cp LICENSE "$STAGE/"
+
+          cd "$RUNNER_TEMP"
+          BASE="railgate-$VERSION-$TARGET"
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            ARCHIVE="$BASE.zip"
+            rm -f "$ARCHIVE"
+            powershell -NoProfile -Command "Compress-Archive -Path '$(cygpath -w "$STAGE")\\*' -DestinationPath '$(cygpath -w "$PWD/$ARCHIVE")'"
+          else
+            ARCHIVE="$BASE.tar.gz"
+            rm -f "$ARCHIVE"
+            tar -czf "$ARCHIVE" -C "$STAGE" .
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            powershell -NoProfile -Command \
+              "(Get-FileHash -Algorithm SHA256 -Path '$(cygpath -w "$PWD/$ARCHIVE")').Hash.ToLower() + '  $ARCHIVE'" \
+              > "$ARCHIVE.sha256"
+          fi
+
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+          ls -lh "$ARCHIVE" "$ARCHIVE.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: railgate-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/railgate-*.tar.gz
+            ${{ runner.temp }}/railgate-*.zip
+            ${{ runner.temp }}/railgate-*.sha256
+
+  release:
+    name: draft GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: dist/*
+          body: |
+            railgate v2 pre-release.
+
+            Assets: `railgate`, `railgate-cloudflare`, `railgate-namecheap`
+            for linux (musl), macOS and Windows. Verify with the matching
+            `.sha256` file.
+
+            This release is a draft; it is not published.
+
+  relay-image:
+    name: relay image (ghcr.io)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive image version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#rust-v}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.relay
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # Intentionally no :latest until v2 ships.
+          tags: |
+            ghcr.io/codyde/railgate-relay:${{ steps.version.outputs.version }}
+            ghcr.io/codyde/railgate-relay:v2
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  npm-packages:
+    name: npm tarballs
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build railway plugin bundle
+        run: npm run build --workspace=@railgate/railway
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: railgate-*
+          path: dist/artifacts
+
+      - name: Unpack binaries per Rust target
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for dir in dist/artifacts/railgate-*; do
+            target="${dir##*/railgate-}"
+            mkdir -p "dist/bin/$target"
+            for archive in "$dir"/*.tar.gz; do
+              tar -xzf "$archive" -C "dist/bin/$target"
+            done
+            for archive in "$dir"/*.zip; do
+              unzip -q -o -j "$archive" -d "dist/bin/$target"
+            done
+          done
+          find dist/bin -maxdepth 2 -type f -printf '%p %s bytes\n' | sort
+
+      - name: Stage npm packages
+        run: node packaging/npm/build.mjs "${GITHUB_REF_NAME#rust-v}" dist/bin
+
+      - name: Upload npm tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          if-no-files-found: error
+          path: dist/bin/npm/*.tgz
+
+      # Publishing is intentionally disabled until the v2 release is approved.
+      # To enable: add NPM_TOKEN, remove `if: false`, and publish the platform
+      # packages BEFORE the wrapper (npm does not guarantee optionalDependencies
+      # ordering, but publishing platforms first avoids a window with no
+      # binaries available).
+      - name: Publish to npm (disabled)
+        if: false
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          for pkg in dist/bin/npm/*-linux-x64-*.tgz \
+                     dist/bin/npm/*-linux-arm64-*.tgz \
+                     dist/bin/npm/*-darwin-x64-*.tgz \
+                     dist/bin/npm/*-darwin-arm64-*.tgz \
+                     dist/bin/npm/*-win32-x64-*.tgz; do
+            npm publish "$pkg" --access public
+          done
+          npm publish dist/bin/npm/railgate-2*.tgz --access public

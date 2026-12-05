@@ -1,0 +1,44 @@
+{
+  "name": "railgate",
+  "version": "2.0.0-alpha.0",
+  "description": "railgate v2 — self-hostable localhost tunnels. This is the v2 native-binary wrapper; the v0.6 Node package of the same name is released from cli/.",
+  "type": "module",
+  "bin": {
+    "railgate": "bin/railgate.js"
+  },
+  "files": [
+    "bin/railgate.js",
+    "plugins/railgate-railway",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@railgate/cli-linux-x64": "2.0.0-alpha.0",
+    "@railgate/cli-linux-arm64": "2.0.0-alpha.0",
+    "@railgate/cli-darwin-x64": "2.0.0-alpha.0",
+    "@railgate/cli-darwin-arm64": "2.0.0-alpha.0",
+    "@railgate/cli-win32-x64": "2.0.0-alpha.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codyde/railgate.git"
+  },
+  "homepage": "https://github.com/codyde/railgate#readme",
+  "bugs": {
+    "url": "https://github.com/codyde/railgate/issues"
+  },
+  "keywords": [
+    "tunnel",
+    "ngrok",
+    "localhost",
+    "webhook",
+    "railway",
+    "self-hosted"
+  ],
+  "license": "MIT"
+}
