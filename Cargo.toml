@@ -6,6 +6,7 @@ members = [
   "crates/railgate-relay",
   "crates/railgate-client",
   "crates/railgate-plugin",
+  "crates/railgate-namecheap",
   "crates/railgate",
 ]
 
@@ -22,6 +23,7 @@ railgate-rewrite = { path = "crates/railgate-rewrite" }
 railgate-relay = { path = "crates/railgate-relay" }
 railgate-client = { path = "crates/railgate-client" }
 railgate-plugin = { path = "crates/railgate-plugin" }
+railgate-namecheap = { path = "crates/railgate-namecheap" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -38,6 +40,9 @@ http = "1"
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+quick-xml = "0.41"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+urlencoding = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 clap = { version = "4", features = ["derive", "env"] }
