@@ -43,6 +43,10 @@ pub struct RelayConfig {
     /// Extra CA PEM for the ACME directory (Pebble/private CA testing).
     pub acme_ca_file: Option<PathBuf>,
     pub acme_propagation_timeout: Duration,
+    /// Renewal check cadence (default 12 h; tests may shorten it).
+    pub acme_renewal_interval: Duration,
+    /// Test hook: pretend "now" is this instant when checking renewal.
+    pub acme_renewal_now: Option<std::time::SystemTime>,
     /// Base data directory (ACME cache, SQLite default).
     pub data_dir: Option<PathBuf>,
     /// Public host tunnels are served under, e.g. `tunnels.example.com` or
@@ -90,6 +94,8 @@ impl Default for RelayConfig {
             acme_directory: None,
             acme_ca_file: None,
             acme_propagation_timeout: Duration::from_secs(120),
+            acme_renewal_interval: Duration::from_secs(12 * 60 * 60),
+            acme_renewal_now: None,
             data_dir: None,
             base_domain: "localhost:3000".to_string(),
             protocol: "http".to_string(),
@@ -195,6 +201,8 @@ impl RelayConfig {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(120),
             ),
+            acme_renewal_interval: Duration::from_secs(12 * 60 * 60),
+            acme_renewal_now: None,
             data_dir: env_string("RAILGATE_DATA_DIR").map(PathBuf::from),
             base_domain,
             protocol,

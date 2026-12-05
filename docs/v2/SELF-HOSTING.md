@@ -302,6 +302,33 @@ Certificate files are re-read when their mtime changes (checked every 5 s).
 Clients that need to trust a private/self-signed CA can set
 `RAILGATE_CA_FILE=/path/to/ca.pem` for `railgate http`/`tcp`/`connect`.
 
+### Running the Pebble ACME test locally
+
+`cargo test -p railgate-relay --test acme_pebble` prints a `SKIPPED:` line and
+returns success unless `RAILGATE_PEBBLE_DIR` is set. To exercise the real
+order/issuance/cleanup/renewal flow locally:
+
+```sh
+mkdir -p /tmp/pebble && cd /tmp/pebble
+curl -fsSL -o pebble.tar.gz \
+  https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-amd64.tar.gz
+tar xzf pebble.tar.gz --strip-components=3
+mkdir -p test/config test/certs/localhost
+for p in test/config/pebble-config.json test/certs/localhost/cert.pem \
+         test/certs/localhost/key.pem test/certs/pebble.minica.pem; do
+  curl -fsSL "https://raw.githubusercontent.com/letsencrypt/pebble/v2.10.3/$p" -o "$p"
+done
+PEBBLE_VA_ALWAYS_VALID=1 PEBBLE_VA_NOSLEEP=1 ./pebble \
+  -config test/config/pebble-config.json &
+RAILGATE_PEBBLE_DIR=/tmp/pebble RAILGATE_REQUIRE_PEBBLE=1 \
+  cargo test -p railgate-relay --test acme_pebble -- --test-threads=1
+```
+
+The test uses a fake `railgate-fakedns` plugin (written by the test), verifies
+TXT upsert/delete calls, a forced-failure cleanup path, and renewal hot-swap
+while an existing TLS connection stays open. CI sets `RAILGATE_REQUIRE_PEBBLE=1`
+so a missing/broken Pebble setup fails instead of silently skipping.
+
 Note: peer-to-peer replica traffic remains plain `http://`; terminate TLS at
 the relay's public listener or use a private network.
 

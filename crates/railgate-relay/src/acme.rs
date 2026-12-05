@@ -30,7 +30,6 @@ const LETSENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub(crate) const LETSENCRYPT_STAGING: &str =
     "https://acme-staging-v02.api.letsencrypt.org/directory";
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const RENEW_CHECK: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// Issue a certificate before startup if ACME is configured and the cached
 /// certificate is missing or near expiry. Returns the PEM paths.
@@ -67,8 +66,10 @@ pub(crate) fn spawn_renewal(cfg: RelayConfig, tls: Arc<TlsState>, shutdown: Canc
     let Some(provider) = spec.strip_prefix("dns:").map(str::to_string) else {
         return;
     };
+    let interval = cfg.acme_renewal_interval.max(Duration::from_millis(10));
+    let now_override = cfg.acme_renewal_now;
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(RENEW_CHECK);
+        let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
@@ -76,7 +77,8 @@ pub(crate) fn spawn_renewal(cfg: RelayConfig, tls: Arc<TlsState>, shutdown: Canc
                 _ = shutdown.cancelled() => return,
                 _ = ticker.tick() => {
                     let cache = cache_dir(&cfg);
-                    if !renewal_due(&cache.join("cert.pem"), SystemTime::now()) {
+                    let now = now_override.unwrap_or_else(SystemTime::now);
+                    if !renewal_due(&cache.join("cert.pem"), now) {
                         continue;
                     }
                     match issue(&cfg, &provider, &cache).await {
@@ -128,128 +130,138 @@ async fn issue_with_plugin(
     cache: &Path,
 ) -> anyhow::Result<()> {
     let zone = choose_zone(plugin, base).await;
-    let account = load_account(cfg, cache).await?;
-    let identifiers = vec![
-        Identifier::Dns(base.to_string()),
-        Identifier::Dns(format!("*.{base}")),
-    ];
-    let mut order = account
-        .new_order(&NewOrder::new(&identifiers))
-        .await
-        .map_err(|err| anyhow::anyhow!("ACME new-order failed: {err}"))?;
-    if !matches!(order.state().status, OrderStatus::Pending) {
-        anyhow::bail!("unexpected ACME order state: {:?}", order.state().status);
-    }
-
-    let record_name = format!("_acme-challenge.{base}");
     let mut record_names = BTreeSet::new();
+    let record_name = format!("_acme-challenge.{base}");
 
-    // Process one pending authorization at a time. DNS plugins upsert TXT by
-    // (type, name), while apex + wildcard share one challenge name, so we
-    // wait for each authorization to become valid before replacing the value.
-    loop {
-        let mut next: Option<(String, String)> = None; // identifier, value
-        {
-            let mut authorizations = order.authorizations();
-            while let Some(result) = authorizations.next().await {
-                let mut authz =
-                    result.map_err(|err| anyhow::anyhow!("ACME authorization failed: {err}"))?;
-                if authz.status != AuthorizationStatus::Pending {
-                    continue;
-                }
-                let identifier = authz.identifier().to_string();
-                let value = {
-                    let mut challenge = authz
-                        .challenge(ChallengeType::Dns01)
-                        .ok_or_else(|| anyhow::anyhow!("ACME offered no dns-01 challenge"))?;
-                    let value = challenge.key_authorization().dns_value();
-                    upsert_txt(plugin, &zone, &record_name, &value).await?;
-                    record_names.insert(record_name.clone());
-                    if !cfg.acme_propagation_timeout.is_zero() {
-                        wait_for_txt(&record_name, &value, cfg.acme_propagation_timeout).await?;
-                    }
-                    challenge
-                        .set_ready()
-                        .await
-                        .map_err(|err| anyhow::anyhow!("ACME set-ready failed: {err}"))?;
-                    value
-                };
-                next = Some((identifier, value));
-                break;
-            }
+    // The cleanup below runs for both success and every error path after an
+    // upsert (including validation/finalize failures).
+    let result: anyhow::Result<()> = async {
+        let account = load_account(cfg, cache).await?;
+        let identifiers = vec![
+            Identifier::Dns(base.to_string()),
+            Identifier::Dns(format!("*.{base}")),
+        ];
+        let mut order = account
+            .new_order(&NewOrder::new(&identifiers))
+            .await
+            .map_err(|err| anyhow::anyhow!("ACME new-order failed: {err}"))?;
+        if !matches!(order.state().status, OrderStatus::Pending) {
+            anyhow::bail!("unexpected ACME order state: {:?}", order.state().status);
         }
-        let Some((identifier, value)) = next else {
-            break;
-        };
 
-        let deadline = tokio::time::Instant::now()
-            + cfg.acme_propagation_timeout.max(Duration::from_secs(120));
+        // Process one pending authorization at a time. DNS plugins upsert TXT
+        // by (type, name), while apex + wildcard share one challenge name, so
+        // we wait for each authorization to become valid before replacing the
+        // value.
         loop {
-            order
-                .refresh()
-                .await
-                .map_err(|err| anyhow::anyhow!("ACME order refresh failed: {err}"))?;
-            let mut status = None;
+            let mut next: Option<(String, String)> = None; // identifier, value
             {
                 let mut authorizations = order.authorizations();
                 while let Some(result) = authorizations.next().await {
-                    let authz = result.map_err(|err| {
-                        anyhow::anyhow!("ACME authorization refresh failed: {err}")
-                    })?;
-                    if authz.identifier().to_string() == identifier {
-                        status = Some(authz.status);
-                        break;
+                    let mut authz = result
+                        .map_err(|err| anyhow::anyhow!("ACME authorization failed: {err}"))?;
+                    if authz.status != AuthorizationStatus::Pending {
+                        continue;
                     }
+                    let identifier = authz.identifier().to_string();
+                    let value = {
+                        let mut challenge = authz
+                            .challenge(ChallengeType::Dns01)
+                            .ok_or_else(|| anyhow::anyhow!("ACME offered no dns-01 challenge"))?;
+                        let value = challenge.key_authorization().dns_value();
+                        record_names.insert(record_name.clone());
+                        upsert_txt(plugin, &zone, &record_name, &value).await?;
+                        if !cfg.acme_propagation_timeout.is_zero() {
+                            wait_for_txt(&record_name, &value, cfg.acme_propagation_timeout)
+                                .await?;
+                        }
+                        challenge
+                            .set_ready()
+                            .await
+                            .map_err(|err| anyhow::anyhow!("ACME set-ready failed: {err}"))?;
+                        value
+                    };
+                    next = Some((identifier, value));
+                    break;
                 }
             }
-            match status {
-                Some(AuthorizationStatus::Valid) => break,
-                Some(AuthorizationStatus::Pending) => {}
-                Some(other) => anyhow::bail!(
-                    "ACME authorization for {identifier} became {other:?} (value {value})"
-                ),
-                None => anyhow::bail!("ACME authorization {identifier} disappeared"),
+            let Some((identifier, value)) = next else {
+                break;
+            };
+
+            let deadline = tokio::time::Instant::now()
+                + cfg.acme_propagation_timeout.max(Duration::from_secs(120));
+            loop {
+                order
+                    .refresh()
+                    .await
+                    .map_err(|err| anyhow::anyhow!("ACME order refresh failed: {err}"))?;
+                let mut status = None;
+                {
+                    let mut authorizations = order.authorizations();
+                    while let Some(result) = authorizations.next().await {
+                        let authz = result.map_err(|err| {
+                            anyhow::anyhow!("ACME authorization refresh failed: {err}")
+                        })?;
+                        if authz.identifier().to_string() == identifier {
+                            status = Some(authz.status);
+                            break;
+                        }
+                    }
+                }
+                match status {
+                    Some(AuthorizationStatus::Valid) => break,
+                    Some(AuthorizationStatus::Pending) => {}
+                    Some(other) => anyhow::bail!(
+                        "ACME authorization for {identifier} became {other:?} (value {value})"
+                    ),
+                    None => anyhow::bail!("ACME authorization {identifier} disappeared"),
+                }
+                if tokio::time::Instant::now() > deadline {
+                    anyhow::bail!("timed out validating ACME challenge {record_name}");
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            if tokio::time::Instant::now() > deadline {
-                anyhow::bail!("timed out validating ACME challenge {record_name}");
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        let status = order
+            .poll_ready(&RetryPolicy::default())
+            .await
+            .map_err(|err| anyhow::anyhow!("ACME order not ready: {err}"))?;
+        if status != OrderStatus::Ready {
+            anyhow::bail!("unexpected ACME order state after challenges: {status:?}");
+        }
+        let private_key_pem = order
+            .finalize()
+            .await
+            .map_err(|err| anyhow::anyhow!("ACME finalize failed: {err}"))?;
+        let certificate_pem = order
+            .poll_certificate(&RetryPolicy::default())
+            .await
+            .map_err(|err| anyhow::anyhow!("ACME certificate poll failed: {err}"))?;
+
+        write_private(cache.join("cert.pem"), certificate_pem.as_bytes())?;
+        write_private(cache.join("key.pem"), private_key_pem.as_bytes())?;
+        Ok(())
+    }
+    .await;
+
+    if !record_names.is_empty() {
+        let refs: Vec<DnsRecordRef> = record_names
+            .iter()
+            .map(|name| DnsRecordRef::new("TXT", name.clone()))
+            .collect();
+        if let Err(err) = plugin
+            .dns_records_delete(DnsRecordsDeleteParams {
+                zone: zone.clone(),
+                records: refs,
+            })
+            .await
+        {
+            tracing::warn!(error = %err, "could not delete ACME challenge TXT records");
         }
     }
-
-    let status = order
-        .poll_ready(&RetryPolicy::default())
-        .await
-        .map_err(|err| anyhow::anyhow!("ACME order not ready: {err}"))?;
-    if status != OrderStatus::Ready {
-        anyhow::bail!("unexpected ACME order state after challenges: {status:?}");
-    }
-    let private_key_pem = order
-        .finalize()
-        .await
-        .map_err(|err| anyhow::anyhow!("ACME finalize failed: {err}"))?;
-    let certificate_pem = order
-        .poll_certificate(&RetryPolicy::default())
-        .await
-        .map_err(|err| anyhow::anyhow!("ACME certificate poll failed: {err}"))?;
-
-    write_private(cache.join("cert.pem"), certificate_pem.as_bytes())?;
-    write_private(cache.join("key.pem"), private_key_pem.as_bytes())?;
-
-    let refs: Vec<DnsRecordRef> = record_names
-        .iter()
-        .map(|name| DnsRecordRef::new("TXT", name.clone()))
-        .collect();
-    if let Err(err) = plugin
-        .dns_records_delete(DnsRecordsDeleteParams {
-            zone: zone.clone(),
-            records: refs,
-        })
-        .await
-    {
-        tracing::warn!(error = %err, "could not delete ACME challenge TXT records");
-    }
-    Ok(())
+    result
 }
 
 async fn upsert_txt(

@@ -88,6 +88,31 @@ where
 
     if let Some(tls) = &tls {
         tls.spawn_reload(state.shutdown.clone());
+        #[cfg(unix)]
+        {
+            // Register the handler synchronously so a very early SIGHUP is
+            // never delivered to the default (terminating) disposition.
+            if let Ok(mut sighup) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                let tls = tls.clone();
+                let token = state.shutdown.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = token.cancelled() => return,
+                            signal = sighup.recv() => {
+                                if signal.is_none() { return; }
+                                match tls.reload() {
+                                    Ok(()) => tracing::info!("TLS certificate reloaded on SIGHUP"),
+                                    Err(err) => tracing::warn!(error = %err, "SIGHUP TLS reload failed"),
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
         if state.cfg.acme.is_some() {
             crate::acme::spawn_renewal(state.cfg.clone(), tls.clone(), state.shutdown.clone());
         }
