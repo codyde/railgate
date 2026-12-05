@@ -256,6 +256,17 @@ pub enum ClientEvent {
     },
     /// A completed HTTP exchange, forwarded from the relay's control stream.
     Request(RequestLog),
+    /// The relay accepted an inbound TCP connection for a TCP tunnel. Emitted
+    /// before the local target is dialled, so callers can log/count accepted
+    /// connections even when the target is down.
+    TcpConnection {
+        tunnel: String,
+        /// Visitor address as reported by the relay, when known.
+        peer: Option<String>,
+    },
+    /// [`run_connect`] accepted a local connection and will forward it to the
+    /// relay-side target. Emitted before the relay dials anything.
+    ConnectOpen { target: String },
     /// One advisory, deduplicated by `code` (or message when `code` is
     /// absent) for the lifetime of the call.
     Notice {
@@ -786,7 +797,13 @@ async fn handle_inbound_stream(
         Some(StreamOpen::Http { tunnel, .. }) => {
             pipe_to_local(stream, tunnel, true, &map, &events, &down).await;
         }
-        Some(StreamOpen::Tcp { tunnel, .. }) => {
+        Some(StreamOpen::Tcp { tunnel, peer }) => {
+            let _ = events
+                .send(ClientEvent::TcpConnection {
+                    tunnel: tunnel.clone(),
+                    peer,
+                })
+                .await;
             pipe_to_local(stream, tunnel, false, &map, &events, &down).await;
         }
         Some(StreamOpen::Control) | Some(StreamOpen::Connect { .. }) | None => {
@@ -930,6 +947,11 @@ async fn accept_forwarded(
     loop {
         match listener.accept().await {
             Ok((socket, _peer)) => {
+                let _ = events
+                    .send(ClientEvent::ConnectOpen {
+                        target: target.to_string(),
+                    })
+                    .await;
                 tokio::spawn(forward_connection(
                     mux.clone(),
                     socket,
