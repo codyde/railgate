@@ -959,10 +959,12 @@ async fn v2_path_mode_rewrites_and_warns_once() {
     )
     .await;
     assert_eq!(status, 200);
-    assert!(
-        String::from_utf8_lossy(&bytes).contains("href=\"/_t/test/style.css\""),
-        "body not rewritten: {}",
-        String::from_utf8_lossy(&bytes)
+    let expected =
+        railgate_rewrite::rewrite_html(b"<head></head><link href=\"/style.css\">", "/_t/test");
+    assert_eq!(
+        &bytes[..],
+        &expected[..],
+        "v2 streaming writer must match the rewriter crate"
     );
     assert!(headers.get("content-length").is_none());
 

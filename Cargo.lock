@@ -1632,6 +1632,7 @@ dependencies = [
  "hyper-util",
  "railgate-client",
  "railgate-proto",
+ "railgate-rewrite",
  "rand 0.9.5",
  "rusqlite",
  "serde",

@@ -71,7 +71,6 @@ const RESPONSE_PAUSE_BYTES: usize = 1024 * 1024;
 const RESPONSE_RESUME_BYTES: usize = 512 * 1024;
 /// Hard cap for clients that ignore `flow-pause`; that exchange is aborted.
 const RESPONSE_ABORT_BYTES: usize = 32 * 1024 * 1024;
-const HTML_REWRITE_CAP: usize = 8 * 1024 * 1024;
 
 const FRAME_CONTROL_TEXT: u8 = 0x00;
 const FRAME_REQUEST_BODY: u8 = 0x01;
@@ -371,6 +370,7 @@ pub(crate) async fn accept(
         .header(CONNECTION, "upgrade")
         .header(UPGRADE, "websocket")
         .header(SEC_WEBSOCKET_ACCEPT, accept)
+        .header(http::header::SERVER, crate::SERVER_HEADER)
         .body(body::empty())
         .expect("101 response")
 }
@@ -1051,9 +1051,7 @@ pub(crate) async fn forward(
     let body = V2Body {
         pending: pending.clone(),
         conn,
-        html_prefix,
-        html: VecDeque::new(),
-        html_bytes: 0,
+        html: html_prefix.map(path_mode::HtmlRewrite::new),
         _pending: pending_guard,
         _inflight: inflight,
         _pump: pump,
@@ -1124,9 +1122,8 @@ async fn pump_request_body(
 struct V2Body {
     pending: Arc<V2Pending>,
     conn: Arc<V2Conn>,
-    html_prefix: Option<String>,
-    html: VecDeque<Bytes>,
-    html_bytes: usize,
+    /// Streaming path-mode HTML rewriter, when this response is HTML.
+    html: Option<path_mode::HtmlRewrite>,
     _pending: PendingGuard,
     _inflight: InflightGuard,
     _pump: tokio::task::JoinHandle<()>,
@@ -1190,34 +1187,23 @@ impl Body for V2Body {
             }
 
             if let Some(next) = chunk {
-                if this.html_prefix.is_some() {
-                    this.html_bytes += next.len();
-                    this.html.push_back(next);
-                    if this.html_bytes <= HTML_REWRITE_CAP {
+                if let Some(html) = this.html.as_mut() {
+                    let rewritten = html.push(next);
+                    if rewritten.is_empty() {
+                        // The rewriter is holding an incomplete tag; wait for
+                        // the next upstream chunk.
                         continue;
                     }
-                    // Too large to rewrite: pass the buffered bytes through.
-                    let mut all = Vec::with_capacity(this.html_bytes);
-                    for part in this.html.drain(..) {
-                        all.extend_from_slice(&part);
-                    }
-                    this.html_prefix = None;
-                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from(all)))));
+                    return Poll::Ready(Some(Ok(Frame::data(rewritten))));
                 }
                 return Poll::Ready(Some(Ok(Frame::data(next))));
             }
 
             if finished {
-                if let Some(prefix) = this.html_prefix.take() {
-                    let mut all = Vec::with_capacity(this.html_bytes);
-                    for part in this.html.drain(..) {
-                        all.extend_from_slice(&part);
+                if let Some(html) = this.html.as_mut() {
+                    if let Some(tail) = html.finish() {
+                        return Poll::Ready(Some(Ok(Frame::data(tail))));
                     }
-                    if all.is_empty() {
-                        return Poll::Ready(None);
-                    }
-                    let rewritten = path_mode::rewrite_html_paths(&all, &prefix);
-                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from(rewritten)))));
                 }
                 return Poll::Ready(None);
             }

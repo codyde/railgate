@@ -1,282 +1,83 @@
 //! Path-mode response rewriting.
 //!
-//! Only responses served under `/_t/<name>/...` are rewritten. Header
-//! rewriting is the same behaviour as `shared/src/rewrite.ts`; the HTML body
-//! pass is a **pass-through hook** for `railgate-rewrite`.
-//!
-//! // TODO(railgate-rewrite): replace [`HtmlRewrite`] with the streaming
-//! // `lol_html` implementation from `crates/railgate-rewrite`.
+//! Headers and streaming HTML bodies are rewritten by `railgate-rewrite`; this
+//! module only adapts its push-based [`railgate_rewrite::HtmlPathRewriter`] to
+//! the `http_body::Body` model used by hyper. No body is buffered.
+
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use railgate_rewrite::HtmlPathRewriter;
 
-/// Prefix a root-absolute redirect target. Protocol-relative (`//host`) and
-/// fully-qualified locations are left alone.
-pub(crate) fn rewrite_location(value: &str, prefix: &str) -> String {
-    if value.starts_with('/') && !value.starts_with("//") {
-        format!("{prefix}{value}")
-    } else {
-        value.to_string()
-    }
-}
+// Header helpers come straight from the rewriter crate (no duplicated logic).
+pub(crate) use railgate_rewrite::{
+    is_compressed, is_html_content_type, rewrite_location, rewrite_set_cookie,
+};
 
-/// Prefix the `Path` attribute of a `Set-Cookie` value (adding one when it is
-/// missing so the cookie is scoped to the tunnel).
-pub(crate) fn rewrite_set_cookie(value: &str, prefix: &str) -> String {
-    if let Some(idx) = find_path_attribute(value) {
-        format!("{}{}{}", &value[..idx], prefix, &value[idx..])
-    } else {
-        format!("{value}; Path={prefix}/")
-    }
-}
+type Sink = Box<dyn FnMut(&[u8]) + Send + Sync>;
 
-/// Byte offset of the `/` that starts an existing `Path=` attribute.
-fn find_path_attribute(value: &str) -> Option<usize> {
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b';' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j + 4 <= bytes.len() && bytes[j..j + 4].eq_ignore_ascii_case(b"path") {
-                let mut k = j + 4;
-                if k < bytes.len() && bytes[k] == b'=' {
-                    k += 1;
-                    if k < bytes.len() && bytes[k] == b'/' {
-                        return Some(k);
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-pub(crate) fn is_html_content_type(value: Option<&str>) -> bool {
-    value
-        .map(|v| v.to_ascii_lowercase().contains("text/html"))
-        .unwrap_or(false)
-}
-
-/// Content-encoded (gzip/br/…) bodies are not safely rewritable.
-pub(crate) fn is_compressed(value: Option<&str>) -> bool {
-    match value {
-        None => false,
-        Some(v) => {
-            let v = v.trim().to_ascii_lowercase();
-            !v.is_empty() && v != "identity"
-        }
-    }
-}
-
-/// One-shot equivalent of `shared/src/rewrite.ts`'s `rewriteHtmlPaths`.
-///
-/// Prefixes root-absolute `href/src/action/formaction/poster/data`
-/// attributes, `srcset` entries, and CSS `url(...)` targets. Bytes are handled
-/// directly (the prefix is ASCII), so UTF-8 content survives untouched.
-pub(crate) fn rewrite_html_paths(input: &[u8], prefix: &str) -> Vec<u8> {
-    let prefixed = rewrite_attributes(input, prefix);
-    let prefixed = rewrite_srcsets(&prefixed, prefix);
-    rewrite_css_urls(&prefixed, prefix)
-}
-
-const URL_ATTRIBUTES: [&[u8]; 6] = [
-    b"href",
-    b"src",
-    b"action",
-    b"formaction",
-    b"poster",
-    b"data",
-];
-
-fn eq_ignore_ascii(a: u8, b: u8) -> bool {
-    a.eq_ignore_ascii_case(&b)
-}
-
-fn starts_ignore_ascii(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len()
-        && haystack[..needle.len()]
-            .iter()
-            .zip(needle)
-            .all(|(a, b)| eq_ignore_ascii(*a, *b))
-}
-
-/// If `input[pos]` begins `\s(attr)\s*=\s*["']/`, return the byte offset of the
-/// `/` that starts the value.
-fn match_root_attribute(input: &[u8], pos: usize) -> Option<usize> {
-    if pos >= input.len() || !input[pos].is_ascii_whitespace() {
-        return None;
-    }
-    let mut i = pos;
-    while i < input.len() && input[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    for attr in URL_ATTRIBUTES {
-        if !starts_ignore_ascii(&input[i..], attr) {
-            continue;
-        }
-        let mut j = i + attr.len();
-        while j < input.len() && input[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= input.len() || input[j] != b'=' {
-            continue;
-        }
-        j += 1;
-        while j < input.len() && input[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= input.len() || (input[j] != b'"' && input[j] != b'\'') {
-            continue;
-        }
-        j += 1;
-        if j + 1 < input.len() && input[j] == b'/' && input[j + 1] != b'/' {
-            return Some(j);
-        }
-    }
-    None
-}
-
-fn rewrite_attributes(input: &[u8], prefix: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() + 32);
-    let mut i = 0;
-    while i < input.len() {
-        if let Some(value_start) = match_root_attribute(input, i) {
-            out.extend_from_slice(&input[i..value_start]);
-            out.extend_from_slice(prefix.as_bytes());
-            i = value_start;
-        } else {
-            out.push(input[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn match_srcset(input: &[u8], pos: usize) -> Option<(usize, u8)> {
-    if pos >= input.len() || !input[pos].is_ascii_whitespace() {
-        return None;
-    }
-    let mut i = pos;
-    while i < input.len() && input[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if !starts_ignore_ascii(&input[i..], b"srcset") {
-        return None;
-    }
-    let mut j = i + b"srcset".len();
-    while j < input.len() && input[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if j >= input.len() || input[j] != b'=' {
-        return None;
-    }
-    j += 1;
-    while j < input.len() && input[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if j >= input.len() || (input[j] != b'"' && input[j] != b'\'') {
-        return None;
-    }
-    Some((j + 1, input[j]))
-}
-
-fn rewrite_srcsets(input: &[u8], prefix: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() + 32);
-    let mut i = 0;
-    while i < input.len() {
-        if let Some((value_start, quote)) = match_srcset(input, i) {
-            let mut end = value_start;
-            while end < input.len() && input[end] != quote {
-                end += 1;
-            }
-            if end < input.len() {
-                out.extend_from_slice(&input[i..value_start]);
-                let mut at_start = true;
-                let mut j = value_start;
-                while j < end {
-                    let byte = input[j];
-                    if at_start {
-                        if byte.is_ascii_whitespace() {
-                            out.push(byte);
-                            j += 1;
-                            continue;
-                        }
-                        if byte == b'/' && input.get(j + 1) != Some(&b'/') {
-                            out.extend_from_slice(prefix.as_bytes());
-                        }
-                        at_start = false;
-                        out.push(byte);
-                        j += 1;
-                        continue;
-                    }
-                    if byte == b',' {
-                        at_start = true;
-                    }
-                    out.push(byte);
-                    j += 1;
-                }
-                i = end;
-                continue;
-            }
-        }
-        out.push(input[i]);
-        i += 1;
-    }
-    out
-}
-
-fn rewrite_css_urls(input: &[u8], prefix: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() + 32);
-    let mut i = 0;
-    while i < input.len() {
-        if starts_ignore_ascii(&input[i..], b"url(") {
-            let mut j = i + 4;
-            while j < input.len() && input[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < input.len() && (input[j] == b'"' || input[j] == b'\'') {
-                j += 1;
-            }
-            if j < input.len() && input[j] == b'/' && input.get(j + 1) != Some(&b'/') {
-                out.extend_from_slice(&input[i..j]);
-                out.extend_from_slice(prefix.as_bytes());
-                i = j;
-                continue;
-            }
-        }
-        out.push(input[i]);
-        i += 1;
-    }
-    out
-}
-
-/// Streaming HTML rewriter hook.
-///
-/// The real implementation will feed `lol_html` here; today every chunk is
-/// passed through unchanged.
+/// Streaming HTML rewriter for one path-mode response body.
 pub(crate) struct HtmlRewrite {
-    #[allow(dead_code)]
-    prefix: String,
+    output: Arc<Mutex<Vec<u8>>>,
+    rewriter: Option<HtmlPathRewriter<'static, Sink>>,
 }
 
 impl HtmlRewrite {
-    pub(crate) fn new(prefix: impl Into<String>) -> Self {
+    pub(crate) fn new(prefix: impl AsRef<str>) -> Self {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink_output = output.clone();
+        let sink: Sink = Box::new(move |chunk: &[u8]| {
+            sink_output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(chunk);
+        });
+        let rewriter = HtmlPathRewriter::new(prefix.as_ref(), sink);
         Self {
-            prefix: prefix.into(),
+            output,
+            rewriter: Some(rewriter),
         }
     }
 
-    /// Rewrite one body chunk. // TODO(railgate-rewrite)
+    /// Feed one upstream body chunk and return whatever the rewriter produced
+    /// for it. May be empty while an incomplete tag is held back.
     pub(crate) fn push(&mut self, chunk: Bytes) -> Bytes {
-        chunk
+        let Some(rewriter) = self.rewriter.as_mut() else {
+            return chunk;
+        };
+        // The sink appends into `output`; clear anything left from a previous
+        // call before writing.
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        // The scanner has no failure modes; `RewriteError` exists for API
+        // growth. Never drop a chunk on an unexpected error.
+        if rewriter.write(&chunk).is_err() {
+            self.rewriter = None;
+            return chunk;
+        }
+        self.take_output()
     }
 
-    /// Flush any trailing bytes. // TODO(railgate-rewrite)
+    /// Finish the document and return any trailing rewritten bytes.
     pub(crate) fn finish(&mut self) -> Option<Bytes> {
-        None
+        let rewriter = self.rewriter.take()?;
+        let _ = rewriter.end();
+        let tail = self.take_output();
+        if tail.is_empty() {
+            None
+        } else {
+            Some(tail)
+        }
+    }
+
+    fn take_output(&self) -> Bytes {
+        let mut buffer = self
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Bytes::from(std::mem::take(&mut *buffer))
     }
 }
 
@@ -284,41 +85,45 @@ impl HtmlRewrite {
 mod tests {
     use super::*;
 
+    fn streamed(input: &[u8], prefix: &str, chunk_size: usize) -> Vec<u8> {
+        let mut rewriter = HtmlRewrite::new(prefix);
+        let mut out = Vec::new();
+        for chunk in input.chunks(chunk_size) {
+            out.extend_from_slice(&rewriter.push(Bytes::copy_from_slice(chunk)));
+        }
+        if let Some(tail) = rewriter.finish() {
+            out.extend_from_slice(&tail);
+        }
+        out
+    }
+
     #[test]
-    fn location_prefixing() {
+    fn streaming_matches_one_shot_across_chunk_boundaries() {
+        let input = br#"<html><head><link href="/style.css"></head><body>
+            <a href="/one">1</a><img src='/two' srcset="/a 1x, /b 2x">
+            <form action="/post"></form><style>body{background:url(/bg.png)}</style>
+            <a href="//cdn.example/x">cdn</a><a href="https://example.com/y">abs</a>
+            </body></html>"#;
+        let expected = railgate_rewrite::rewrite_html(input, "/_t/abc");
+        for chunk_size in [1, 2, 3, 5, 7, 16, 64, 4096] {
+            assert_eq!(
+                streamed(input, "/_t/abc", chunk_size),
+                expected,
+                "chunk size {chunk_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn headers_come_from_the_rewriter_crate() {
         assert_eq!(rewrite_location("/login", "/_t/abc"), "/_t/abc/login");
         assert_eq!(rewrite_location("//cdn/x", "/_t/abc"), "//cdn/x");
-        assert_eq!(rewrite_location("https://x/y", "/_t/abc"), "https://x/y");
-    }
-
-    #[test]
-    fn html_root_urls_are_rewritten() {
-        let input = br#"<a href="/x">x</a><img src='/y' srcset="/a 1x, /b 2x"><style>body{background:url(/z)}</style>"#;
-        let out = rewrite_html_paths(input, "/_t/abc");
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains(r#"href="/_t/abc/x""#));
-        assert!(text.contains(r#"src='/_t/abc/y'"#));
-        assert!(text.contains("/_t/abc/a 1x"));
-        assert!(text.contains("/_t/abc/b 2x"));
-        assert!(text.contains("url(/_t/abc/z)"));
-        // Protocol-relative and absolute URLs are untouched.
-        let untouched = rewrite_html_paths(br#"<a href="//cdn/x">"#, "/_t/abc");
-        assert_eq!(untouched, br#"<a href="//cdn/x">"#.to_vec());
-    }
-
-    #[test]
-    fn cookie_path_rewriting() {
         assert_eq!(
             rewrite_set_cookie("sid=1; Path=/; HttpOnly", "/_t/abc"),
             "sid=1; Path=/_t/abc/; HttpOnly"
         );
-        assert_eq!(
-            rewrite_set_cookie("sid=1", "/_t/abc"),
-            "sid=1; Path=/_t/abc/"
-        );
-        assert_eq!(
-            rewrite_set_cookie("sid=1; path=/app", "/_t/abc"),
-            "sid=1; path=/_t/abc/app"
-        );
+        assert!(is_html_content_type(Some("text/html; charset=utf-8")));
+        assert!(!is_compressed(Some("identity")));
+        assert!(is_compressed(Some("gzip")));
     }
 }

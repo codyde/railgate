@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, REFERER, SEC_WEBSOCKET_ACCEPT,
-    SEC_WEBSOCKET_KEY, UPGRADE,
+    SEC_WEBSOCKET_KEY, SERVER, UPGRADE,
 };
 use http::{HeaderMap, Request, Response, StatusCode, Uri};
 use hyper::body::Incoming;
@@ -204,6 +204,7 @@ async fn route(
                 "protocolVersion": 2,
                 "protocolVersions": [2, 3],
                 "openMode": state.cfg.open_mode(),
+                "version": env!("CARGO_PKG_VERSION"),
             }),
         );
     }
@@ -336,6 +337,7 @@ async fn accept_v3(
         .header(CONNECTION, "upgrade")
         .header(UPGRADE, "websocket")
         .header(SEC_WEBSOCKET_ACCEPT, accept)
+        .header(SERVER, crate::SERVER_HEADER)
         .body(body::empty())
         .expect("101 response")
 }
@@ -344,6 +346,7 @@ fn dashboard_page() -> Response<RespBody> {
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(SERVER, crate::SERVER_HEADER)
         .body(body::full(DASHBOARD_HTML))
         .expect("dashboard response")
 }
@@ -395,6 +398,7 @@ async fn tunnels_api(state: &SharedState) -> Response<RespBody> {
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json")
         .header(CACHE_CONTROL, "no-store")
+        .header(SERVER, crate::SERVER_HEADER)
         .body(body::full(Bytes::from(bytes)))
         .expect("api response")
 }
@@ -404,6 +408,7 @@ fn json_response(status: StatusCode, value: serde_json::Value) -> Response<RespB
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
+        .header(SERVER, crate::SERVER_HEADER)
         .body(body::full(Bytes::from(bytes)))
         .expect("json response")
 }

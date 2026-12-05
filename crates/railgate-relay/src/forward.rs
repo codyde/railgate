@@ -13,7 +13,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use http::header::{
-    HeaderValue, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SET_COOKIE, UPGRADE,
+    HeaderValue, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SERVER, SET_COOKIE,
+    UPGRADE,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
@@ -56,6 +57,7 @@ pub(crate) fn text_response(status: StatusCode, message: &str) -> Response<RespB
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "text/plain")
+        .header(SERVER, crate::SERVER_HEADER)
         .body(body::full(Bytes::from(message.to_string())))
         .expect("static response")
 }
