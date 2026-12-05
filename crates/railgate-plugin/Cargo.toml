@@ -1,8 +1,13 @@
 [package]
 name = "railgate-plugin"
+description = "railgate v2 plugin protocol types, host (spawns railgate-<name>) and Rust plugin SDK"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-railgate-proto.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
