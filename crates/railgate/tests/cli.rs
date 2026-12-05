@@ -278,6 +278,39 @@ fn plugin_install_copies_verifies_and_can_be_used() {
         .stdout(predicate::str::contains("authenticated as tester"));
 }
 
+#[cfg(unix)]
+#[test]
+fn plugin_install_accepts_versioned_release_asset_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("railgate-railway-0.7.0-alpha.2.js");
+    write_plugin(&source, "railway");
+
+    railgate()
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("RAILGATE_PLUGIN_DIR")
+        .arg("plugin")
+        .arg("install")
+        .arg(&source)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("installed railway"));
+
+    let installed = dir.path().join("railgate/plugins/railgate-railway");
+    assert!(
+        installed.is_file(),
+        "versioned release asset was not installed"
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(dir.path().join("railgate/plugins/installed.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["plugins"][0]["name"], "railway");
+    assert_eq!(
+        manifest["plugins"][0]["source"],
+        format!("path:{}", source.display())
+    );
+}
+
 #[test]
 fn plugin_install_refuses_bad_names() {
     let dir = tempfile::tempdir().unwrap();

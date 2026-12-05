@@ -171,6 +171,7 @@ railgate setup [--provider railway | --manual]
 railgate status [-r url] [--relay-name name]  relay health + active tunnels
 railgate auth login|logout|whoami <plugin>    manage provider credentials
 railgate plugin list|install|path
+railgate upgrade [--check] [--pre] [--version v] [--yes] [--cli|--plugins|--relays]
 railgate domain add|status|remove    (delegates to the relay's provider plugin)
 railgate reset
 ```

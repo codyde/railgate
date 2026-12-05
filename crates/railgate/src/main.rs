@@ -6,6 +6,7 @@ mod config;
 mod connect;
 mod domain;
 mod plugin_cmd;
+mod plugin_manifest;
 mod pluginui;
 mod pluginutil;
 mod project;
@@ -18,6 +19,7 @@ mod setup;
 mod status;
 mod tunnel;
 mod ui;
+mod upgrade;
 
 use std::path::PathBuf;
 
@@ -195,6 +197,35 @@ enum Command {
         command: PluginCommand,
     },
 
+    /// Upgrade the CLI, installed plugins and provider-managed relays
+    #[command(disable_version_flag = true)]
+    Upgrade {
+        /// Only report what is available; exit 10 if anything is upgradable
+        #[arg(long)]
+        check: bool,
+        /// Include prerelease releases
+        #[arg(long)]
+        pre: bool,
+        /// Upgrade to (or check) a specific version
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Do not ask before upgrading relays
+        #[arg(long)]
+        yes: bool,
+        /// Only upgrade the CLI
+        #[arg(long)]
+        cli: bool,
+        /// Only upgrade installed plugins
+        #[arg(long)]
+        plugins: bool,
+        /// Only upgrade relays
+        #[arg(long)]
+        relays: bool,
+        /// Hidden test hook: executable to replace instead of the running one
+        #[arg(long, hide = true, value_name = "PATH")]
+        exe_path: Option<PathBuf>,
+    },
+
     /// Clear saved config (optionally destroying the relay deployment)
     Reset,
 
@@ -289,6 +320,9 @@ enum ConfigCommand {
 async fn main() {
     let cli = Cli::parse();
     let style = Style::auto();
+    if !matches!(&cli.command, Command::Upgrade { .. }) {
+        upgrade::spawn_update_notice(style);
+    }
     match dispatch(cli, style).await {
         Ok(code) => std::process::exit(code),
         Err(err) => {
@@ -662,6 +696,32 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                 }
             }
             Ok(0)
+        }
+        Command::Upgrade {
+            check,
+            pre,
+            version,
+            yes,
+            cli,
+            plugins,
+            relays,
+            exe_path,
+        } => {
+            upgrade::run(
+                style,
+                upgrade::UpgradeOptions {
+                    check,
+                    pre,
+                    version,
+                    yes,
+                    cli,
+                    plugins,
+                    relays,
+                    relay_name: relay_name.clone(),
+                    exe_path,
+                },
+            )
+            .await
         }
         Command::Reset => {
             reset::run(style).await?;

@@ -42,7 +42,7 @@ never start a browser: without stored credentials they return JSON-RPC
 | `auth/whoami` | `{}` | `{account?}` | `-32001` when there is no usable session |
 | `deploy/apply` | `{name?, token, settings?}` | `{relay:{url, base_domain, protocol:"https", wildcard_tls:false}, provider_ref:{projectId, environmentId, serviceId, serviceDomain}}` | OAuth if needed; creates a project, deploys the railgate template with `RAILGATE_TOKEN`, attaches `/data`, discovers the public domain, waits for `/_railgate/whoami` |
 | `deploy/status` | `{provider_ref}` | `{state:"running"\|"deploying"\|"failed"\|"missing", url?, detail?}` | state mapping is documented below |
-| `deploy/upgrade` | `{provider_ref}` | `{}` | `serviceInstanceRedeploy` (latest deployment's commit/image) |
+| `deploy/upgrade` | `{provider_ref, version?, image?}` | `{}` | with `image`: `serviceInstanceUpdate(input:{source:{image}})` then `serviceInstanceDeployV2` (new deployment); without it: `serviceInstanceRedeploy` (old snapshot) |
 | `deploy/destroy` | `{provider_ref}` | `{}` | asks `ui/confirm`, default **false**, then `projectDelete` |
 | `domains/add` | `{provider_ref, domain}` | `{domain, records:[{type,name,value}], state}` | normalizes a bare domain to a wildcard; `records` are FQDNs and include the ownership-verification TXT record |
 | `domains/status` | `{provider_ref, domain?}` | `{domain?, state, records?, detail?}` | once verified, sets `BASE_DOMAIN`/`PROTOCOL` and redeploys; returns `active` on the next poll |
@@ -91,8 +91,12 @@ is used in this repository's tests):
 - `deploy/status` maps Railway deployment statuses (`SUCCESS`, `BUILDING`,
   `CRASHED`, …) onto `running`/`deploying`/`failed`/`missing`. The GraphQL
   fields are verified; the mapping is this plugin's policy.
-- `deploy/upgrade` uses `serviceInstanceRedeploy`, which redeploys the latest
-  deployment using its existing commit/image. It does not fetch a new commit.
+- `deploy/upgrade` with no `image` uses `serviceInstanceRedeploy`, which
+  redeploys the latest deployment using its existing commit/image. With an
+  `image`, it updates the service instance source and calls
+  `serviceInstanceDeployV2` so the new deployment actually pulls that image.
+  The GraphQL shape is verified against Railway's public schema/docs; see the
+  comment in `src/deploy.ts`.
 - `deploy/apply`'s `settings` parameter is accepted for protocol compatibility
   but currently ignored.
 - The `<service>.railway.internal` fallback described above.

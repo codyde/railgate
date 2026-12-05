@@ -342,7 +342,18 @@ pub struct DeployStatusResult {
     pub detail: Option<String>,
 }
 
-/// Params for `deploy/status`, `deploy/upgrade`, `deploy/destroy`,
+/// Params for `deploy/upgrade`. `version` and `image` are additive fields from
+/// the upgrade flow; older plugins ignore them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeployUpgradeParams {
+    pub provider_ref: ProviderRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+/// Params for `deploy/status`, `deploy/destroy`,
 /// `domains/status`, `domains/remove` and `targets/list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderRefParams {

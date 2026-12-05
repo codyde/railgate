@@ -287,11 +287,44 @@ railgate status --relay-name work
 
 `status` checks every configured relay (or the named one) through
 `/_railgate/whoami`, prints the relay version, protocol, auth mode and active
-tunnels, and exits non-zero if any checked relay is unreachable. Use
+tunnels, and exits non-zero if any checked relay is unreachable. A relay older
+than the CLI is flagged with the `railgate upgrade --relays` command. Use
 `--relay-name` to select a saved relay, or `-r <url>` to check an ad-hoc relay
 instead of the configured ones; `-t <token>` overrides its token. `-t` without
 `-r` is ignored because `status` only reads tokens from the config for saved
 relays.
+
+## Upgrade railgate
+
+All v2 components share one version. `railgate upgrade` resolves the newest
+release from GitHub (or `RAILGATE_RELEASES_URL`), reads `manifest.json`,
+verifies SHA-256 checksums and upgrades in order: CLI, installed plugins, then
+relays.
+
+```sh
+railgate upgrade --check        # table; exits 10 if anything is upgradable
+railgate upgrade                # all three steps
+railgate upgrade --pre          # include prereleases
+railgate upgrade --version 0.8.0
+railgate upgrade --cli
+railgate upgrade --plugins
+railgate upgrade --relays --relay-name work --yes
+```
+
+The CLI replaces itself atomically when installed directly. If it lives under
+`node_modules` or `~/.cargo/bin`, the command prints `npm i -g …` /
+`cargo install …` instead. Plugins installed through `railgate plugin install`
+are tracked in `~/.config/railgate/plugins/installed.json`; release-sourced
+plugins (including `railgate-railway`) are replaced, while path/URL installs
+are listed and left alone. Provider-managed relays call the hosting plugin's
+`deploy/upgrade` with the release image; self-hosted relays print `docker
+pull` and systemd steps. Relay upgrades ask for confirmation unless `--yes`.
+Interactive commands also show a cached, non-blocking update notice (disable
+with `RAILGATE_NO_UPDATE_CHECK=1`).
+
+`railgate plugin install` accepts local executables, URLs and versioned release
+asset names such as `railgate-railway-0.7.0-alpha.2.js`; it installs them as
+`railgate-<name>` and records the version/source/hash for `upgrade`.
 
 ## Use the relay as a forward proxy
 

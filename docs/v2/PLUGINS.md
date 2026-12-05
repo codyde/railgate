@@ -38,12 +38,25 @@ railgate plugin install https://example.com/downloads/railgate-namecheap \
 ```
 
 The source may be a local executable or an `http(s)` URL. Its file name must
-match `railgate-[a-z0-9-]+`; the CLI refuses anything else. Local files are
+match `railgate-<name>` or a versioned release asset
+`railgate-<name>-<semver>[.js]` (for example
+`railgate-railway-0.7.0-alpha.2.js`); the CLI refuses anything else and strips
+the version/extension for the installed `railgate-<name>`. Local files are
 copied, downloads are fetched (optionally verified with `--sha256`), the file
 is written with mode `0755`, and the CLI runs an `initialize` handshake with a
 five-second timeout. A plugin that fails the handshake is removed and the
-command exits non-zero. `railgate plugin list` then shows its name, version and
-capabilities.
+command exits non-zero. Successful installs are recorded in
+`~/.config/railgate/plugins/installed.json` for `railgate upgrade`:
+
+```json
+{"version":1,"plugins":[
+  {"name":"cloudflare","version":"0.1.0","source":"release","sha256":"…"}
+]}
+```
+
+`source` is `release`, `path:<absolute-path>` or `url:<url>`; path/URL installs
+are left alone by `upgrade`, release installs are replaced from the next
+release. `railgate plugin list` then shows its name, version and capabilities.
 
 You can still install manually by copying an executable into
 `~/.config/railgate/plugins/` with mode `0755`.
@@ -142,8 +155,9 @@ the relay URL, token and opaque `provider_ref` in your config.
 
 - `deploy/status` maps Railway deployment states to
   `running`/`deploying`/`failed`/`missing`.
-- `deploy/upgrade` redeploys the latest deployment's existing commit/image; it
-  does not fetch a new commit.
+- `deploy/upgrade` with no options redeploys the latest deployment's existing
+  commit/image. With `{version?, image?}` it updates the service instance
+  source image and starts a new deployment that pulls it.
 - `deploy/destroy` confirms (default: no) and deletes the Railway project.
   `railgate reset` offers this before removing the config entry.
 - `domains/add`, `domains/status` and `domains/remove` register a wildcard

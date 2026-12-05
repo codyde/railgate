@@ -9,6 +9,7 @@ use railgate_plugin::host::{list_plugins, plugins_dir, NoopUi, PluginProcess};
 use railgate_plugin::types::{Capability, InitializeResult};
 use sha2::{Digest, Sha256};
 
+use crate::plugin_manifest;
 use crate::ui::{print_success, print_table, Style};
 
 pub async fn list(style: Style) -> Result<()> {
@@ -75,15 +76,22 @@ pub async fn install(style: Style, source: String, sha256: Option<String>) -> Re
     let name = plugin_name_from_source(&source)?;
     let expected_hash = sha256.as_deref().map(parse_sha256).transpose()?;
 
-    let bytes = if is_http_url(&source) {
-        download(&source).await?
+    let source_record = if is_http_url(&source) {
+        format!("url:{source}")
     } else {
         if source.contains("://") {
             bail!("unsupported URL scheme; only http:// and https:// downloads are supported");
         }
+        let absolute = std::fs::canonicalize(&source).unwrap_or_else(|_| PathBuf::from(&source));
+        format!("path:{}", absolute.display())
+    };
+    let bytes = if is_http_url(&source) {
+        download(&source).await?
+    } else {
         std::fs::read(&source)
             .with_context(|| format!("could not read plugin executable {source:?}"))?
     };
+    let installed_sha256 = sha256_hex(&bytes);
 
     if let Some(expected) = expected_hash {
         let actual = sha256_hex(&bytes);
@@ -130,6 +138,7 @@ pub async fn install(style: Style, source: String, sha256: Option<String>) -> Re
         }
     };
 
+    plugin_manifest::record(&info.name, &info.version, source_record, installed_sha256)?;
     print_success(
         style,
         &format!(
@@ -164,11 +173,26 @@ fn plugin_name_from_source(source: &str) -> Result<String> {
             .and_then(|name| name.to_str())
             .unwrap_or("")
     };
-    let Some(name) = file_name.strip_prefix("railgate-") else {
+    let Some(stem) = file_name.strip_prefix("railgate-") else {
         bail!(
-            "plugin executable must be named `railgate-<name>` (for example              `railgate-cloudflare`), got {file_name:?}"
+            "plugin executable must be named `railgate-<name>` or              `railgate-<name>-<version>[.js]`, got {file_name:?}"
         );
     };
+    let stem = stem
+        .strip_suffix(".js")
+        .or_else(|| stem.strip_suffix(".exe"))
+        .unwrap_or(stem);
+    // Release assets are `railgate-<name>-<semver>.js`. Strip the rightmost
+    // suffix that parses as semver, leaving hyphens that belong to the name.
+    let mut name = stem;
+    for (index, _) in stem.match_indices('-').rev() {
+        if let Ok(version) = semver::Version::parse(&stem[index + 1..]) {
+            if !version.to_string().is_empty() {
+                name = &stem[..index];
+                break;
+            }
+        }
+    }
     if name.is_empty()
         || !name
             .chars()
@@ -287,6 +311,14 @@ mod tests {
         assert!(plugin_name_from_source("/tmp/railgate-").is_err());
         assert!(plugin_name_from_source("/tmp/railgate-Cloudflare").is_err());
         assert!(plugin_name_from_source("https://example.com/").is_err());
+        assert_eq!(
+            plugin_name_from_source("/tmp/railgate-railway-0.7.0-alpha.2.js").unwrap(),
+            "railway"
+        );
+        assert_eq!(
+            plugin_name_from_source("/tmp/railgate-my-plugin-1.2.3").unwrap(),
+            "my-plugin"
+        );
     }
 
     #[test]

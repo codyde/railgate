@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use semver::Version;
 
 use crate::config;
 use crate::relay_http::RelayHttp;
@@ -107,6 +108,22 @@ pub async fn run(
                     protocol,
                     style.dim(auth)
                 );
+                if let Some(relay_version) = whoami
+                    .version
+                    .as_deref()
+                    .and_then(|text| Version::parse(text).ok())
+                {
+                    if let Ok(cli_version) = Version::parse(env!("CARGO_PKG_VERSION")) {
+                        if relay_version < cli_version {
+                            println!(
+                                "    {}",
+                                style.yellow(&format!(
+                                    "relay {relay_version} is older than the CLI {cli_version} — run `railgate upgrade --relays`"
+                                ))
+                            );
+                        }
+                    }
+                }
 
                 match client.tunnels(Duration::from_secs(5)).await {
                     Ok(list) if list.active.is_empty() => {
