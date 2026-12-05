@@ -4,5 +4,15 @@ description = "Streaming path-prefix rewriting for path-mode tunnels"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Alternative lol_html element-content-handler implementation (slower on
+# element-dense documents; kept for parity/reference).
+lol-html-backend = ["dep:lol_html", "dep:encoding_rs"]
 
 [dependencies]
+lol_html = { workspace = true, optional = true }
+encoding_rs = { workspace = true, optional = true }
+memchr = { workspace = true }
