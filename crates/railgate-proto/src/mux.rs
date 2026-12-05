@@ -6,13 +6,74 @@
 //! tokio `AsyncRead + AsyncWrite` ([`MuxStream`]).
 
 use std::future::poll_fn;
-use std::task::Poll;
+use std::io;
+use std::mem::MaybeUninit;
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use futures::io::{AsyncRead as FuturesAsyncRead, AsyncWrite as FuturesAsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::compat::TokioAsyncReadCompatExt;
 
-pub type MuxStream = Compat<yamux::Stream>;
+/// A yamux stream exposed as a tokio `AsyncRead + AsyncWrite`.
+///
+/// Deliberately *not* `tokio_util::compat::Compat`: that adapter calls
+/// `ReadBuf::initialize_unfilled()` before every read, zero-filling the whole
+/// destination buffer. For a 16 KiB hyper read buffer (and a 64 KiB copy
+/// buffer on the client) that memset dominated the tunnel read path even
+/// though yamux immediately overwrites the buffer. This adapter hands yamux
+/// the uninitialized destination, exactly as tokio's own `AsyncRead`
+/// implementations do.
+#[derive(Debug)]
+pub struct MuxStream(yamux::Stream);
+
+impl MuxStream {
+    fn new(inner: yamux::Stream) -> Self {
+        Self(inner)
+    }
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let inner = &mut self.get_mut().0;
+        // SAFETY: `unfilled_mut` exposes the uninitialized tail of the buffer;
+        // it is only ever handed to a writer, never read here.
+        let unfilled = unsafe { buf.unfilled_mut() };
+        // SAFETY: `futures::io::AsyncRead::poll_read` may only write to the
+        // slice and reports how many bytes it wrote; it never reads from it.
+        // `assume_init` then marks exactly those bytes initialized before
+        // exposing them through `ReadBuf`.
+        let slice = unsafe { &mut *(unfilled as *mut [MaybeUninit<u8>] as *mut [u8]) };
+        let n = ready!(Pin::new(inner).poll_read(cx, slice))?;
+        // SAFETY: the callee initialized `n` bytes of the slice.
+        unsafe { buf.assume_init(n) };
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_close(cx)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -110,7 +171,7 @@ impl Mux {
                 if let Some(reply) = pending_open.take() {
                     match conn.poll_new_outbound(cx) {
                         Poll::Ready(r) => {
-                            let _ = reply.send(r.map(|s| s.compat()));
+                            let _ = reply.send(r.map(MuxStream::new));
                             continue;
                         }
                         Poll::Pending => pending_open = Some(reply),
@@ -119,7 +180,7 @@ impl Mux {
                 match conn.poll_next_inbound(cx) {
                     Poll::Ready(Some(Ok(stream))) => {
                         // Receiver dropped means nobody accepts; drop stream.
-                        let _ = in_tx.send(stream.compat());
+                        let _ = in_tx.send(MuxStream::new(stream));
                     }
                     Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
                     Poll::Ready(None) => return Poll::Ready(Ok(())),
