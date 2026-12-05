@@ -1,5 +1,6 @@
 [package]
 name = "railgate"
+description = "The railgate CLI: expose local services through a railgate relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,5 +9,34 @@ license.workspace = true
 name = "railgate"
 path = "src/main.rs"
 
+[features]
+default = []
+# Links the relay server library into `railgate serve`. Off until the relay
+# crate's library API lands.
+relay = ["dep:railgate-relay"]
+
 [dependencies]
 railgate-proto.workspace = true
+railgate-client.workspace = true
+railgate-plugin.workspace = true
+railgate-relay = { workspace = true, optional = true }
+
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+rand.workspace = true
+
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+cliclack = "0.3"
+indicatif = "0.18"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+serde_yaml = "0.9"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
