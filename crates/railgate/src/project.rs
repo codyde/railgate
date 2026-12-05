@@ -57,6 +57,9 @@ pub struct Entry {
     /// Visitor IP/CIDR allowlist for http and tcp tunnels.
     #[serde(default)]
     pub allow_ips: Vec<String>,
+    /// Serve the local traffic inspector for this HTTP tunnel.
+    #[serde(default)]
+    pub inspect: bool,
 }
 
 /// A validated tunnel from the project file.
@@ -69,6 +72,7 @@ pub enum ParsedTunnel {
         host_header: Option<String>,
         basic_auth: Option<String>,
         allow_ips: Vec<String>,
+        inspect: bool,
     },
     Tcp {
         name: String,
@@ -136,6 +140,7 @@ fn validate_entry(name: &str, entry: &Entry) -> Result<ParsedTunnel> {
                         host_header: entry.host_header.clone().filter(|s| !s.is_empty()),
                         basic_auth: entry.basic_auth.clone().filter(|s| !s.is_empty()),
                         allow_ips: entry.allow_ips.clone(),
+                        inspect: entry.inspect,
                     })
                 }
                 ExposeScheme::Tcp => {
@@ -147,6 +152,9 @@ fn validate_entry(name: &str, entry: &Entry) -> Result<ParsedTunnel> {
                     }
                     if entry.basic_auth.is_some() {
                         bail!("tunnel {name:?}: `basic_auth` only applies to http tunnels");
+                    }
+                    if entry.inspect {
+                        bail!("tunnel {name:?}: `inspect` only applies to http tunnels");
                     }
                     if entry.remote_port == Some(0) {
                         bail!("tunnel {name:?}: `remote_port` must be greater than zero");
@@ -170,9 +178,10 @@ fn validate_entry(name: &str, entry: &Entry) -> Result<ParsedTunnel> {
                 || entry.host_header.is_some()
                 || entry.basic_auth.is_some()
                 || !entry.allow_ips.is_empty()
+                || entry.inspect
             {
                 bail!(
-                    "tunnel {name:?}: `subdomain`, `remote_port`, `host_header`, `basic_auth` and `allow_ips` do not apply to `connect`"
+                    "tunnel {name:?}: `subdomain`, `remote_port`, `host_header`, `basic_auth`, `allow_ips` and `inspect` do not apply to `connect`"
                 );
             }
             let listen = entry.listen.as_deref().ok_or_else(|| {
@@ -300,6 +309,7 @@ tunnels:
                 host_header: Some("localhost:3000".into()),
                 basic_auth: None,
                 allow_ips: Vec::new(),
+                inspect: false,
             }
         );
     }
@@ -403,6 +413,37 @@ tunnels:
             .unwrap_err()
             .to_string()
             .contains("subdomain"));
+    }
+
+    #[test]
+    fn inspect_only_applies_to_http_tunnels() {
+        let project = parse(
+            r#"
+tunnels:
+  web:
+    expose: "http://localhost:3000"
+    inspect: true
+"#,
+        )
+        .unwrap();
+        match &validate(&project).unwrap()[0] {
+            ParsedTunnel::Http { inspect, .. } => assert!(*inspect),
+            other => panic!("unexpected tunnel: {other:?}"),
+        }
+
+        let project = parse(
+            r#"
+tunnels:
+  db:
+    expose: "tcp://localhost:5432"
+    inspect: true
+"#,
+        )
+        .unwrap();
+        assert!(validate(&project)
+            .unwrap_err()
+            .to_string()
+            .contains("inspect"));
     }
 
     #[test]

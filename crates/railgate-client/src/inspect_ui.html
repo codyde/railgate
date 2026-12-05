@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>railgate inspector</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131722;
+    --panel-2: #0f131c;
+    --border: #232838;
+    --text: #d7dce5;
+    --muted: #8a93a6;
+    --accent: #5b8def;
+    --live: #2ec27e;
+    --warn: #e6b450;
+    --bad: #e5534b;
+    --cyan: #56c8d8;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 14px 20px; border-bottom: 1px solid var(--border);
+  }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .5px; }
+  header .muted { color: var(--muted); }
+  header .spacer { flex: 1; }
+  .badge {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted);
+  }
+  .badge.live { color: var(--live); border-color: #1d5a40; }
+  input#filter {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 6px 10px; width: 260px; font: inherit; outline: none;
+  }
+  input#filter:focus { border-color: var(--accent); }
+  main { display: flex; height: calc(100vh - 57px); }
+  #list-pane { width: 58%; min-width: 520px; overflow: auto; border-right: 1px solid var(--border); }
+  #detail-pane { flex: 1; overflow: auto; padding: 18px 20px; background: var(--panel-2); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover td { background: var(--panel); }
+  tbody tr.selected td { background: #1a2234; }
+  td.path { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .st { font-weight: 600; }
+  .s2 { color: var(--live); } .s3 { color: var(--cyan); }
+  .s4 { color: var(--warn); } .s5 { color: var(--bad); }
+  .replay { color: var(--accent); font-size: 11px; border: 1px solid #2a3b5e; border-radius: 4px; padding: 0 4px; }
+  .empty { color: var(--muted); padding: 24px 12px; }
+  .detail-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  .detail-head .title { font-size: 15px; }
+  .detail-head .muted { color: var(--muted); }
+  .detail-head .spacer { flex: 1; }
+  button {
+    background: #1b2a4a; color: #cfe0ff; border: 1px solid #2f4d82;
+    border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer;
+  }
+  button:hover { background: #223764; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 22px 0 8px; }
+  .headers td { white-space: normal; word-break: break-all; border-bottom: 1px solid #1b2030; padding: 4px 8px; }
+  .headers td:first-child { color: var(--muted); width: 220px; }
+  pre.body {
+    margin: 0; padding: 12px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; max-height: 380px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  }
+  .hint { color: var(--muted); font-size: 12px; margin: 6px 0; }
+  .err { color: var(--bad); }
+  a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>railgate</h1>
+  <span class="muted">inspector</span>
+  <span class="badge live" id="live">● live</span>
+  <span class="badge" id="count">0 requests</span>
+  <span class="spacer"></span>
+  <input id="filter" placeholder="filter method, path, status…" autocomplete="off" />
+</header>
+<main>
+  <div id="list-pane">
+    <table>
+      <thead><tr>
+        <th>Time</th><th>Method</th><th>Path</th><th>Status</th>
+        <th class="num">Duration</th><th class="num">Size</th><th>Tunnel</th>
+      </tr></thead>
+      <tbody id="list-body"></tbody>
+    </table>
+    <div class="empty" id="empty">Waiting for HTTP requests…</div>
+  </div>
+  <div id="detail-pane">
+    <div class="empty" id="detail-empty">Select a request to see headers and bodies.</div>
+    <div id="detail" hidden></div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let requests = [];
+let selected = null;
+
+function esc(value) {
+  return String(value == null ? "" : value).replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+}
+function fmtTime(ms) {
+  const d = new Date(ms || 0);
+  return d.toLocaleTimeString([], { hour12: false });
+}
+function fmtDuration(ms) {
+  if (ms == null) return "-";
+  if (ms < 1000) return Math.round(ms) + "ms";
+  return (ms / 1000).toFixed(1) + "s";
+}
+function fmtSize(bytes) {
+  if (bytes == null) return "-";
+  if (bytes < 1024) return bytes + "B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + "KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + "MB";
+}
+function statusClass(status) {
+  if (status >= 500) return "s5";
+  if (status >= 400) return "s4";
+  if (status >= 300) return "s3";
+  return "s2";
+}
+function filterText(req) {
+  return [req.method, req.path, req.status, req.tunnel, req.replay ? "replay" : ""].join(" ").toLowerCase();
+}
+function visibleRequests() {
+  const q = $("filter").value.trim().toLowerCase();
+  return q ? requests.filter(r => filterText(r).includes(q)) : requests;
+}
+function renderList() {
+  const rows = visibleRequests();
+  $("count").textContent = requests.length + (requests.length === 1 ? " request" : " requests");
+  $("empty").hidden = rows.length > 0;
+  const body = $("list-body");
+  body.innerHTML = rows.map(r => {
+    const cls = statusClass(r.status);
+    return `<tr data-id="${r.id}" class="${selected && selected.id === r.id ? "selected" : ""}">
+      <td class="num">${esc(fmtTime(r.start))}</td>
+      <td>${esc(r.method)}</td>
+      <td class="path" title="${esc(r.path)}">${esc(r.path)}${r.replay ? ' <span class="replay">replay</span>' : ""}</td>
+      <td class="st ${cls}">${r.status || "-"}</td>
+      <td class="num">${esc(fmtDuration(r.duration))}</td>
+      <td class="num">${esc(fmtSize(r.responseSize))}</td>
+      <td class="muted">${esc(r.tunnel)}</td>
+    </tr>`;
+  }).join("");
+  body.querySelectorAll("tr").forEach(tr => tr.addEventListener("click", () => select(Number(tr.dataset.id))));
+}
+function prettyBody(body) {
+  if (!body) return "";
+  if (body.text != null) {
+    let text = body.text;
+    const lowerHeaders = (body.text || "");
+    if (!text) return "(empty)";
+    return text;
+  }
+  return body.hex || "(binary body)";
+}
+function bodyBlock(label, body) {
+  if (!body) return "";
+  const flags = [];
+  if (body.truncated) flags.push("truncated to 64 KiB");
+  if (body.encoded) flags.push("encoded (gzip/br, not decompressed)");
+  let text = prettyBody(body);
+  // Pretty-print JSON when the body is textual JSON.
+  if (body.text != null) {
+    try { text = JSON.stringify(JSON.parse(body.text), null, 2); } catch (_) {}
+  }
+  return `<h3>${esc(label)} body <span class="muted">(${esc(fmtSize(body.size))})</span></h3>
+    ${flags.length ? `<div class="hint">${esc(flags.join(" · "))}</div>` : ""}
+    <pre class="body">${esc(text)}</pre>`;
+}
+function headersTable(headers) {
+  if (!headers || !headers.length) return '<div class="hint">(no headers)</div>';
+  return `<table class="headers"><tbody>${headers.map(h => `<tr><td>${esc(h.name)}</td><td>${esc(h.value)}</td></tr>`).join("")}</tbody></table>`;
+}
+function renderDetail() {
+  if (!selected) return;
+  $("detail-empty").hidden = true;
+  const d = $("detail");
+  d.hidden = false;
+  const r = selected;
+  const cls = statusClass(r.status);
+  d.innerHTML = `
+    <div class="detail-head">
+      <span class="title"><span class="${cls}">${r.status}</span> ${esc(r.method)} <span class="muted">${esc(r.path)}</span></span>
+      ${r.replay ? '<span class="replay">replay</span>' : ""}
+      <span class="muted">${esc(fmtDuration(r.duration))} · ${esc(fmtTime(r.start))} · ${esc(r.tunnel)}</span>
+      <span class="spacer"></span>
+      <button id="replay-btn" ${r.request.body.truncated ? "disabled" : ""}>Replay</button>
+    </div>
+    ${r.request.body.truncated ? '<div class="hint">Request body was truncated; replay is disabled.</div>' : ""}
+    <h3>Request headers</h3>
+    ${headersTable(r.request.headers)}
+    ${bodyBlock("Request", r.request.body)}
+    <h3>Response headers</h3>
+    ${headersTable(r.response.headers)}
+    ${bodyBlock("Response", r.response.body)}
+  `;
+  const button = $("replay-btn");
+  if (button) button.addEventListener("click", replay);
+}
+async function select(id) {
+  try {
+    const response = await fetch(`/api/requests/${id}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    selected = await response.json();
+    renderList();
+    renderDetail();
+    history.replaceState(null, "", `?select=${id}`);
+  } catch (err) {
+    $("detail-empty").hidden = false;
+    $("detail-empty").textContent = "Could not load request: " + err.message;
+    $("detail-empty").className = "empty err";
+  }
+}
+async function replay() {
+  if (!selected) return;
+  const button = $("replay-btn");
+  if (button) { button.disabled = true; button.textContent = "Replaying…"; }
+  try {
+    const response = await fetch(`/api/requests/${selected.id}/replay`, { method: "POST" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    await load();
+    await select(data.id);
+  } catch (err) {
+    if (button) { button.disabled = false; button.textContent = "Replay"; }
+    alert("Replay failed: " + err.message);
+  }
+}
+async function load() {
+  const response = await fetch("/api/requests");
+  requests = await response.json();
+  renderList();
+  const params = new URLSearchParams(location.search);
+  const wanted = Number(params.get("select") || location.hash.replace(/^#/, ""));
+  if (wanted) await select(wanted);
+}
+$("filter").addEventListener("input", renderList);
+const events = new EventSource("/api/stream");
+events.onmessage = (event) => {
+  try {
+    const summary = JSON.parse(event.data);
+    if (!requests.some(r => r.id === summary.id)) requests.unshift(summary);
+    else requests = requests.map(r => r.id === summary.id ? summary : r);
+    renderList();
+  } catch (_) {}
+};
+events.onerror = () => { $("live").textContent = "● reconnecting"; $("live").classList.remove("live"); };
+events.onopen = () => { $("live").textContent = "● live"; $("live").classList.add("live"); };
+load();
+</script>
+</body>
+</html>

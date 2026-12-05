@@ -69,6 +69,10 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 
+pub mod inspect;
+
+pub use inspect::{start as start_inspector, Inspector, InspectorHandle};
+
 /// How often we send a control `Ping`.
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// How long we tolerate hearing no control frame before treating the session
@@ -88,6 +92,8 @@ pub struct LocalTunnel {
     pub spec: TunnelSpec,
     /// Local `host:port` to pipe bytes to, e.g. `"localhost:3000"`.
     pub target: String,
+    /// Optional local traffic inspector; `None` is the zero-cost path.
+    pub inspect: Option<Arc<inspect::Inspector>>,
 }
 
 impl LocalTunnel {
@@ -95,6 +101,7 @@ impl LocalTunnel {
         Self {
             spec,
             target: target.into(),
+            inspect: None,
         }
     }
 
@@ -141,6 +148,12 @@ impl LocalTunnel {
     /// Ask the relay to evict a live tunnel holding the requested name.
     pub fn with_force(mut self, force: bool) -> Self {
         self.spec.force = force;
+        self
+    }
+
+    /// Tee HTTP bytes for this tunnel into an inspector.
+    pub fn with_inspector(mut self, inspector: Arc<inspect::Inspector>) -> Self {
+        self.inspect = Some(inspector);
         self
     }
 
@@ -872,9 +885,27 @@ async fn pipe_to_local(
                     .await;
             }
 
-            let _ =
-                copy_bidirectional_with_sizes(&mut stream, &mut socket, COPY_BUF, COPY_BUF).await;
-            let _ = stream.shutdown().await;
+            if let Some(inspector) = &local.inspect {
+                let tap = Arc::new(inspect::StreamInspector::new(
+                    inspector.clone(),
+                    tunnel.clone(),
+                    target.clone(),
+                ));
+                let mut upstream = inspect::TeeIo::new(stream, tap.clone(), inspect::Tap::Request);
+                let mut downstream = inspect::TeeIo::new(socket, tap, inspect::Tap::Response);
+                let _ = copy_bidirectional_with_sizes(
+                    &mut upstream,
+                    &mut downstream,
+                    COPY_BUF,
+                    COPY_BUF,
+                )
+                .await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut upstream).await;
+            } else {
+                let _ = copy_bidirectional_with_sizes(&mut stream, &mut socket, COPY_BUF, COPY_BUF)
+                    .await;
+                let _ = stream.shutdown().await;
+            }
         }
         Err(e) => {
             let newly_down = down

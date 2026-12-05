@@ -16,6 +16,9 @@ tunnels:
     expose: "http://localhost:3000"
     subdomain: app
     host_header: localhost:3000
+    # Local traffic inspector (http://127.0.0.1:4040), shared by every
+    # tunnel marked `inspect: true` in this file.
+    inspect: true
     # Optional visitor protection:
     # basic_auth: "user:pass"
     # allow_ips: ["203.0.113.0/24"]
