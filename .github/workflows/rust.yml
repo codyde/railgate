@@ -1,7 +1,6 @@
 name: Rust CI
 
-# v2 Rust workspace CI. The existing Node CI lives in ci.yml and keeps running;
-# this workflow is additive.
+# Rust workspace CI. Node/JS CI (the Railway plugin) lives in ci.yml.
 on:
   push:
     branches: [main]
@@ -105,25 +104,3 @@ jobs:
           curl -skf https://localhost:14000/dir >/dev/null
           cd "$GITHUB_WORKSPACE"
           cargo test -p railgate-relay --test acme_pebble -- --test-threads=1
-
-  node-plugin:
-    name: railway plugin (node)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - run: npm ci
-
-      - name: Build @railgate/railway
-        run: npm run build --workspace=@railgate/railway
-
-      - name: Typecheck @railgate/railway
-        run: npm run typecheck --workspace=@railgate/railway
-
-      - name: Test (includes plugins/railway)
-        run: npm test

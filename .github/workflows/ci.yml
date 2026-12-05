@@ -1,25 +1,38 @@
 name: CI
 
+# Node/JS CI for the v2 repository. The only Node component left is the
+# Railway plugin (and the esbuild-based npm packaging). Rust CI is rust.yml.
 on:
   push:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-node-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test:
+  node:
+    name: railway plugin (node)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
+
       - run: npm ci
-      - name: Typecheck
-        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
       - name: Lint
         run: npm run lint
+
       - name: Test
         run: npm test
-      - name: Bundle CLI
-        run: npm run bundle --workspace=railgate

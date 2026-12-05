@@ -10,8 +10,8 @@
 #   docker buildx build -f Dockerfile.relay \
 #     --platform linux/amd64,linux/arm64 -t ghcr.io/codyde/railgate-relay:v2 .
 #
-# The `relay` feature is required for `railgate serve`; the client commands are
-# always compiled in. See docs/v2/RELEASING.md.
+# The `relay` feature is enabled explicitly here (it is also the crate default);
+# the client commands are always compiled in. See docs/v2/RELEASING.md.
 
 # ---------------------------------------------------------------------------
 # planner: turn the workspace into a cargo-chef recipe (dependency manifest)
