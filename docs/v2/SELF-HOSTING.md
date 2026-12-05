@@ -1,0 +1,257 @@
+# Self-hosting a railgate v2 relay
+
+`railgate serve` is a single, statically linkable binary. It reads all relay
+settings from environment variables, serves plain HTTP on `0.0.0.0:$PORT`, and
+has no database server dependency: tunnel history is SQLite (or in-memory).
+
+This page assumes you have built the binary as described in
+[GETTING-STARTED.md](GETTING-STARTED.md).
+
+## Run it directly
+
+```sh
+export RAILGATE_TOKEN="$(openssl rand -hex 32)"
+export BASE_DOMAIN="relay.example.com"
+export PROTOCOL="https"
+export RAILGATE_DATA_DIR="$HOME/.local/share/railgate"
+
+railgate serve
+```
+
+`serve` binds `0.0.0.0:$PORT` (default `3000`). It stops cleanly on Ctrl+C or
+SIGTERM and drains in-flight requests for up to five seconds.
+
+If `RAILGATE_TOKEN` is unset or empty, the relay runs in **open mode**: anyone
+who can reach it can register tunnels. Only do that on a trusted local network.
+
+## Run it in Docker
+
+The repository's `Dockerfile.relay` builds a static musl binary into
+`gcr.io/distroless/static-debian12:nonroot`. It sets `RAILGATE_DATA_DIR=/data`,
+`PORT=3000`, and the entrypoint `/railgate serve`.
+
+```sh
+docker build -f Dockerfile.relay -t railgate-relay:dev .
+docker run --rm \
+  -p 3000:3000 \
+  -e RAILGATE_TOKEN="$(openssl rand -hex 32)" \
+  -e BASE_DOMAIN=localhost:3000 \
+  -v "$PWD/data:/data" \
+  railgate-relay:dev
+```
+
+For TCP tunnels, publish the same range the relay is told to use:
+
+```sh
+docker run --rm \
+  -p 3000:3000 -p 20000-20100:20000-20100 \
+  -e RAILGATE_TOKEN=... \
+  -e BASE_DOMAIN=relay.example.com \
+  -e PROTOCOL=https \
+  -e RAILGATE_TCP_PORTS=20000-20100 \
+  -e RAILGATE_TCP_HOST=relay.example.com \
+  -v "$PWD/data:/data" \
+  railgate-relay:dev
+```
+
+The multi-arch release workflow publishes
+`ghcr.io/codyde/railgate-relay:<version>` and `:v2` (no `:latest` yet). Until
+the first `rust-v*` release is cut, build locally with the commands above.
+
+## Run it under systemd
+
+```ini
+# /etc/systemd/system/railgate.service
+[Unit]
+Description=railgate relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=railgate
+Group=railgate
+ExecStart=/usr/local/bin/railgate serve
+EnvironmentFile=/etc/railgate/relay.env
+Environment=RAILGATE_DATA_DIR=/var/lib/railgate
+StateDirectory=railgate
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/etc/railgate/relay.env` is a plain `KEY=value` file, for example:
+
+```sh
+PORT=3000
+BASE_DOMAIN=relay.example.com
+PROTOCOL=https
+RAILGATE_TOKEN=replace-with-a-long-random-token
+# Add this only if a trusted reverse proxy is the sole route to the relay:
+# RAILGATE_TRUSTED_PROXY=true
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now railgate
+```
+
+`StateDirectory=railgate` creates `/var/lib/railgate` with the service user's
+ownership; `RAILGATE_DATA_DIR` points SQLite there. Without a data directory
+or `RAILGATE_DB_PATH`, tunnel history is in-memory and lost on restart.
+
+## TLS and reverse proxies
+
+**The relay binary does not terminate TLS.** It serves HTTP/1.1 (including
+WebSocket upgrades) on `PORT`. `PROTOCOL` and `RAILGATE_WILDCARD_TLS` only
+control the URLs the relay advertises and prefers; they do not create a TLS
+listener or obtain certificates.
+
+For public HTTPS, put a TLS-terminating reverse proxy or load balancer in
+front, with WebSocket upgrades enabled:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+}
+```
+
+Set `PROTOCOL=https` and `BASE_DOMAIN` to the public host the proxy serves. If
+the proxy is the only thing that can reach the relay, set
+`RAILGATE_TRUSTED_PROXY=true` so visitor IPs come from the first
+`X-Forwarded-For` entry. If clients can reach the relay directly, leave it
+false: otherwise they can spoof their source address.
+
+For per-tunnel subdomains (`https://name.example.com`), the proxy must accept a
+wildcard hostname and present a certificate covering it (`*.tunnels.example.com`
+or equivalent). That is a proxy/ACME concern, not something `railgate serve`
+manages.
+
+## Environment reference
+
+These are read by `RelayConfig::from_env()` at startup. Boolean values accept
+`1/true/yes/on` and `0/false/no/off`; any other value is treated as unset.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `3000` | HTTP listen port. `serve` always binds `0.0.0.0`. Invalid values abort startup. |
+| `RAILGATE_TOKEN` | unset (open mode) | Shared bearer token for tunnel registration, `whoami`, the tunnels API and `connect`. Empty means open mode. |
+| `BASE_DOMAIN` | `RAILWAY_PUBLIC_DOMAIN`, else `localhost:<PORT>` | Public host suffix for tunnel URLs, e.g. `tunnels.example.com`. A port is allowed for local use. |
+| `RAILWAY_PUBLIC_DOMAIN` | unset | Fallback for `BASE_DOMAIN`. Railway sets this automatically. |
+| `PROTOCOL` | `http`; `https` when `BASE_DOMAIN` or `RAILWAY_PUBLIC_DOMAIN` is set | Scheme used in advertised tunnel URLs. Only `http` and `https` are recognized; this does not enable TLS. |
+| `RAILGATE_MAX_BODY_BYTES` | `104857600` (100 MiB) | Reject inbound request bodies larger than this. |
+| `RAILGATE_REQUEST_TIMEOUT_MS` | `30000` | Time-to-first-byte budget for forwarding a request to the local service. |
+| `RAILGATE_DATA_DIR` | unset | Directory for `railgate.sqlite`. Unset means in-memory history. |
+| `RAILGATE_DB_PATH` | unset | Exact SQLite file path; wins over `RAILGATE_DATA_DIR`. `:memory:` forces in-memory. |
+| `RAILGATE_TCP_PORTS` | unset (disabled) | Public TCP port or inclusive range, e.g. `20001` or `20000-20100`. |
+| `RAILGATE_TCP_HOST` | host part of `BASE_DOMAIN` | Host shown in `tcp://host:port` addresses. Use the public hostname or IP. |
+| `RAILGATE_CONNECT_ALLOW` | empty (disabled) | Comma-separated `host:port` globs allowed for `connect`. |
+| `RAILGATE_TRUSTED_PROXY` | `true` when any `RAILWAY_*` variable is present, else `false` | Trust the first `X-Forwarded-For` entry as the visitor IP. |
+| `RAILGATE_WILDCARD_TLS` | `false` when the base-domain host ends in `.up.railway.app`, else `true` | Whether `<name>.<base_domain>` is covered by a TLS certificate. Controls which URL the client shows first. |
+
+The relay version reported by `/_railgate/whoami` comes from the binary itself.
+
+If the SQLite file cannot be opened, the relay still starts and falls back to
+in-memory history, matching the v0.6 Node relay.
+
+## TCP port ranges
+
+TCP tunnels use additional public ports beyond the HTTP listener.
+`RAILGATE_TCP_PORTS` accepts one port (`20001`) or an inclusive range
+(`20000-20100`). On registration the relay:
+
+1. If the client requested `--remote-port`, binds it only when it is inside the
+   range and free; otherwise registration fails with “Port N is unavailable”.
+2. With no requested port, scans the range and binds the first free port.
+
+If no port in the range can be bound, the client is told the range is
+exhausted. Tunnel ports are bound on `0.0.0.0`, like the HTTP listener, so they
+are public as soon as the firewall/NAT allows them. Expose the range through
+your firewall, NAT, container publishing, or hosting provider's TCP proxy.
+`RAILGATE_TCP_HOST` is only the hostname printed to clients; it does not create
+the mapping.
+
+## Connect allowlist
+
+`connect` lets an authenticated client ask the relay to dial a target from the
+relay's network. It is disabled unless `RAILGATE_CONNECT_ALLOW` is non-empty.
+The value is a comma-separated list of `HOST:PORT` globs, matched
+case-insensitively:
+
+```sh
+RAILGATE_CONNECT_ALLOW='*.railway.internal:*,postgres.example.net:5432'
+```
+
+Glob rules:
+
+- `*` and `?` match within one host label or within the port.
+- A `*` host label never crosses a dot: `*.railway.internal:*` matches
+  `postgres.railway.internal:5432`, but not `evil.com:5432` and not
+  `x.railway.internal.evil.com:1`.
+- IPv6 targets use `[addr]:port`.
+
+The allow-list is the security boundary — treat it as such. `connect` is
+available to anyone holding the relay token, and its traffic bypasses the HTTP
+request path (no body limits, no HTTP request timeout; the relay still applies
+a 10-second dial timeout). Keep the patterns narrow, do not enable it on a
+relay in open mode, and rotate the token if it leaks.
+
+## Wildcard TLS and path mode
+
+The relay always advertises two URLs for an HTTP tunnel:
+
+- subdomain: `<protocol>://<name>.<base_domain>`
+- path: `<protocol>://<base_domain>/_t/<name>/`
+
+`RAILGATE_WILDCARD_TLS` decides which one the CLI presents first and whether it
+prints a “needs custom wildcard domain” hint:
+
+- **true** — the certificate covers `*.<base_domain>`; the subdomain URL is
+  primary. This is the normal setup with a wildcard DNS record and certificate.
+- **false** — only the base host is covered (the default on
+  `*.up.railway.app`); the path URL is primary. Path mode keeps the visitor on
+  one origin, which is friendlier to cookies and CORS.
+
+In path mode the relay rewrites `Location`, `Set-Cookie` `Path` attributes, and
+root-absolute URLs in uncompressed HTML so most applications keep working. It
+cannot rewrite URLs built inside JavaScript (`fetch()`, WebSocket URLs, etc.);
+those can “escape” the `/_t/<name>/` prefix. The relay sends a one-time notice
+when it detects an escaped request. Use a dedicated subdomain (a custom
+wildcard domain) for apps that construct absolute URLs in JavaScript.
+
+Both URLs always work when a wildcard DNS/certificate setup is present; the
+setting only changes client preference and the note shown by the CLI. If you
+change `BASE_DOMAIN`, `PROTOCOL`, or `RAILGATE_WILDCARD_TLS`, restart the relay
+and re-register clients so clients pick up the new relay info.
+
+## Domain and certificate management
+
+`railgate domain add` is implemented through the relay's hosting-provider
+plugin (`domains/*`) and an optional DNS plugin. A manually deployed relay has
+no provider attached, so the CLI refuses the command. For self-hosting, point
+DNS at your relay and set `BASE_DOMAIN`/`PROTOCOL` yourself; certificate
+issuance belongs to your reverse proxy or hosting platform.
+
+## Health and observability
+
+- `GET /_railgate/whoami` — authentication check, base domain, protocol and
+  version.
+- `GET /_railgate/api/tunnels` — active tunnels as JSON (token-protected).
+- `GET /` on the base host, or `dashboard.<base_domain>` — dashboard HTML with
+  recent history.
+- `railgate status` from a configured client — calls the two endpoints above.
+
+Set `RAILGATE_TOKEN` for any internet-facing deployment and keep the SQLite
+directory backed up if you care about tunnel history.
