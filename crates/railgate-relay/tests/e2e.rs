@@ -215,12 +215,33 @@ async fn local_http(req: Request<Incoming>) -> Result<Response<TestBody>, Infall
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(support::full(body))
             .unwrap()
+    } else if path.ends_with("/big-html") {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(support::full(big_html()))
+            .unwrap()
     } else if path.ends_with("/hello") {
         text("hello from local")
     } else {
         text("local fallback")
     };
     Ok(response)
+}
+
+/// Deterministic ~1 MiB HTML page with plenty of root-absolute URLs.
+fn big_html() -> Vec<u8> {
+    let mut html = String::with_capacity(1_200_000);
+    html.push_str(
+        "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"/assets/app.css\"></head><body>\n",
+    );
+    for i in 0..9000 {
+        html.push_str(&format!(
+            "<div class=\"row\"><a href=\"/page/{i}\">Page {i}</a><img src=\"/img/{i}.png\" srcset=\"/img/{i}@2x.png 2x\"><form action=\"/submit/{i}\"></form></div>\n"
+        ));
+    }
+    html.push_str("<a href=\"//cdn.example/keep\">cdn</a></body></html>\n");
+    html.into_bytes()
 }
 
 fn local_ws(mut req: Request<Incoming>) -> Response<TestBody> {
@@ -467,6 +488,42 @@ async fn real_client_tcp_tunnel_streams_fifty_mib() {
 
     client.stop().await;
     echo.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn real_client_path_mode_streams_one_mib_html() {
+    let relay = TestRelay::start(None).await;
+    let (local_addr, local) = spawn_http_server().await;
+
+    let mut client = spawn_client(ClientConfig {
+        relay_url: format!("http://127.0.0.1:{}", relay.port),
+        token: None,
+        tunnels: vec![LocalTunnel::http("web", local_addr.to_string()).with_name("e2e-path")],
+        reconnect: fast_reconnect(),
+    });
+    let tunnels = wait_registered(&mut client.events).await;
+    assert_eq!(tunnels[0].name, "e2e-path");
+
+    let original = big_html();
+    assert!(original.len() > 1_000_000, "page should be ~1 MiB");
+    let expected = railgate_rewrite::rewrite_html(&original, "/_t/e2e-path");
+
+    let (status, headers, body) = http_request(
+        relay.port,
+        &relay.base_domain,
+        Method::GET,
+        "/_t/e2e-path/big-html",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(headers.get("content-length").is_none());
+    assert_eq!(body.len(), expected.len());
+    assert_eq!(&body[..], &expected[..]);
+
+    client.stop().await;
+    local.stop().await;
     relay.stop().await;
 }
 

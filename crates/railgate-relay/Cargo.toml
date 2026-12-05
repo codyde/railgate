@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 railgate-proto.workspace = true
+railgate-rewrite.workspace = true
 
 anyhow.workspace = true
 bytes.workspace = true

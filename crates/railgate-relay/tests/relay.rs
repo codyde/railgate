@@ -34,6 +34,10 @@ async fn proxies_get_through_subdomain() {
     assert_eq!(status, 200);
     assert_eq!(&body[..], b"hello");
     assert_eq!(headers.get("x-upstream").unwrap().to_str().unwrap(), "one");
+    assert!(
+        headers.get("server").is_none(),
+        "proxied responses must not get the relay Server header"
+    );
 
     // Forwarded headers match server.ts' addForwardedHeaders.
     let (_, _, body) = http_request(
@@ -191,7 +195,7 @@ async fn rejects_bad_tokens_on_connect_and_whoami() {
     assert_eq!(status, 401);
 
     // The right token still works and yields the compatibility shape.
-    let (status, _, body) = http_request_with_headers(
+    let (status, headers, body) = http_request_with_headers(
         relay.port,
         &relay.base_domain,
         Method::GET,
@@ -208,6 +212,13 @@ async fn rejects_bad_tokens_on_connect_and_whoami() {
     assert_eq!(value["baseDomain"], relay.base_domain);
     assert_eq!(value["protocol"], "http");
     assert_eq!(value["openMode"], false);
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert!(headers
+        .get("server")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("railgate/"));
 
     relay.stop().await;
 }
@@ -309,10 +320,14 @@ async fn serves_dashboard_and_tunnels_api() {
     // Give the 502-free path a request so counters move.
     let _ = http_request(relay.port, &relay.host("dash"), Method::GET, "/hello", None).await;
 
-    let (status, _, body) =
+    let (status, headers, body) =
         http_request(relay.port, &relay.base_domain, Method::GET, "/", None).await;
     assert_eq!(status, 200);
     assert!(String::from_utf8_lossy(&body).contains("<title>railgate</title>"));
+    assert_eq!(
+        headers.get("server").unwrap().to_str().unwrap(),
+        format!("railgate/{}", env!("CARGO_PKG_VERSION"))
+    );
 
     let (status, headers, body) = http_request(
         relay.port,

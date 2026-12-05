@@ -25,6 +25,9 @@ mod state;
 mod tcp;
 mod v2;
 
+/// Value of the `Server` header on relay-generated responses.
+pub(crate) const SERVER_HEADER: &str = concat!("railgate/", env!("CARGO_PKG_VERSION"));
+
 pub use config::RelayConfig;
 pub use server::{serve, serve_with_shutdown, RelayHandle};
 pub use store::TunnelRecord;
