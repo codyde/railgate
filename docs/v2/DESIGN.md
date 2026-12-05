@@ -165,7 +165,8 @@ railgate tcp <port> [--remote-port]  expose local TCP
 railgate connect <target> -l <addr>  reach a target from the relay's network
 railgate up [-c railgate.yml]        run all tunnels from a project file
 railgate setup [--provider railway | --manual]
-railgate status                      relay health + active tunnels
+railgate status [-r url] [--relay-name name]  relay health + active tunnels
+railgate auth login|logout|whoami <plugin>    manage provider credentials
 railgate plugin list|install|path
 railgate domain add|status|remove    (delegates to the relay's provider plugin)
 railgate reset

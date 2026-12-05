@@ -1,6 +1,7 @@
 //! The `railgate` CLI: one binary that wires the client, plugin host and
 //! (feature-gated) relay together.
 
+mod auth;
 mod config;
 mod connect;
 mod domain;
@@ -24,6 +25,7 @@ use clap::{Args, Parser, Subcommand};
 use railgate_client::LocalTunnel;
 use railgate_proto::TunnelKind;
 
+use crate::auth::AuthAction;
 use crate::tunnel::{ConnectSpec, SessionConfig, SummaryMode};
 use crate::ui::Style;
 
@@ -124,9 +126,15 @@ enum Command {
         /// Hosting provider plugin (default: railway)
         #[arg(long, value_name = "NAME")]
         provider: Option<String>,
-        /// Config entry name for this relay
+        /// Config entry name for this relay (alias: global --relay-name)
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+    },
+
+    /// Manage provider credentials through a plugin
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
     },
 
     /// Show relay health, version and active tunnels
@@ -169,6 +177,25 @@ struct RelayArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Log in to a provider plugin
+    Login {
+        #[arg(value_name = "PLUGIN")]
+        plugin: String,
+    },
+    /// Remove a provider plugin's stored credentials
+    Logout {
+        #[arg(value_name = "PLUGIN")]
+        plugin: String,
+    },
+    /// Show the authenticated account, if any
+    Whoami {
+        #[arg(value_name = "PLUGIN")]
+        plugin: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum DomainCommand {
     /// Register a wildcard domain and print (or apply) its DNS records
     Add {
@@ -199,10 +226,14 @@ enum PluginCommand {
     List,
     /// Print the plugin search path
     Path,
-    /// Install a plugin (coming soon)
+    /// Install a plugin from a local executable or an http(s) URL
     Install {
-        #[arg(value_name = "NAME")]
-        name: Option<String>,
+        /// Path to a `railgate-<name>` executable, or an http(s) URL
+        #[arg(value_name = "PATH_OR_URL")]
+        source: String,
+        /// Verify a downloaded file against this SHA-256 (64 hex chars)
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
     },
 }
 
@@ -412,14 +443,25 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                     manual,
                     provider,
                     name,
+                    relay_name: relay_name.clone(),
                 },
                 style,
             )
             .await?;
             Ok(0)
         }
-        Command::Status { .. } => {
-            let healthy = status::run(style, relay_name.clone()).await?;
+        Command::Auth { command } => {
+            let (action, plugin) = match command {
+                AuthCommand::Login { plugin } => (AuthAction::Login, plugin),
+                AuthCommand::Logout { plugin } => (AuthAction::Logout, plugin),
+                AuthCommand::Whoami { plugin } => (AuthAction::Whoami, plugin),
+            };
+            auth::run(action, &plugin, style).await?;
+            Ok(0)
+        }
+        Command::Status { relay } => {
+            let flags = resolve_flags(&relay, relay_name.clone());
+            let healthy = status::run(style, relay_name.clone(), &flags).await?;
             Ok(if healthy { 0 } else { 1 })
         }
         Command::Domain { command } => {
@@ -443,7 +485,9 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             match command {
                 PluginCommand::List => plugin_cmd::list(style).await?,
                 PluginCommand::Path => plugin_cmd::path(style)?,
-                PluginCommand::Install { name } => plugin_cmd::install(style, name)?,
+                PluginCommand::Install { source, sha256 } => {
+                    plugin_cmd::install(style, source, sha256).await?
+                }
             }
             Ok(0)
         }
