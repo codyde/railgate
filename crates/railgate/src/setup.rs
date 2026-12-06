@@ -29,6 +29,14 @@ pub struct SetupOptions {
     pub name: Option<String>,
     /// Global `--relay-name`; accepted as an alias for `--name`.
     pub relay_name: Option<String>,
+    /// Railway project name (defaults to `railgate`).
+    pub project_name: Option<String>,
+    /// Railway workspace id (or `RAILGATE_RAILWAY_WORKSPACE`).
+    pub workspace: Option<String>,
+    /// Pin a relay image for provider deploys.
+    pub image: Option<String>,
+    /// Non-interactive mode (no prompts beyond provider auth).
+    pub yes: bool,
 }
 
 /// `--name` wins over the global `--relay-name`; both default to `default`.
@@ -52,7 +60,7 @@ pub async fn run(options: SetupOptions, style: Style) -> Result<()> {
             .provider
             .clone()
             .unwrap_or_else(|| "railway".to_owned());
-        run_provider(&name, &provider, style).await
+        run_provider(&name, &provider, &options, style).await
     }
 }
 
@@ -121,8 +129,15 @@ async fn run_manual(name: &str, style: Style) -> Result<()> {
     Ok(())
 }
 
-async fn run_provider(name: &str, provider: &str, style: Style) -> Result<()> {
-    let _ = cliclack::intro(format!("railgate setup ({provider})"));
+async fn run_provider(
+    name: &str,
+    provider: &str,
+    options: &SetupOptions,
+    style: Style,
+) -> Result<()> {
+    if !options.yes {
+        let _ = cliclack::intro(format!("railgate setup ({provider})"));
+    }
 
     let token = generate_token();
     let _ = cliclack::note(
@@ -141,11 +156,29 @@ async fn run_provider(name: &str, provider: &str, style: Style) -> Result<()> {
 
         let spinner = cliclack::spinner();
         spinner.start(format!("Deploying a relay with {}", info.display_name));
+        let workspace = options
+            .workspace
+            .clone()
+            .or_else(|| std::env::var("RAILGATE_RAILWAY_WORKSPACE").ok())
+            .filter(|value| !value.trim().is_empty());
+        let settings = if options.image.is_some() || workspace.is_some() {
+            Some(serde_json::json!({
+                "image": options.image,
+                "workspace_id": workspace,
+            }))
+        } else {
+            None
+        };
+        let project_name = options
+            .project_name
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "railgate".to_owned());
         let deployed = process
             .deploy_apply(DeployApplyParams {
-                name: Some("railgate".to_owned()),
+                name: Some(project_name),
                 token: token.clone(),
-                settings: None,
+                settings,
             })
             .await;
         let deployed = match deployed {
