@@ -89,8 +89,28 @@ export interface ProviderRef {
 export interface DeployApplyParams {
   name?: string;
   token: string;
-  /** Reserved for provider-specific tuning; currently ignored. */
+  /** Optional deployment tuning: image pin and workspace override. */
   settings?: Record<string, unknown>;
+}
+
+export interface DeployApplySettings {
+  /** Pin the service to a specific image instead of the template repo. */
+  image?: string;
+  /** Workspace id; defaults to the account's first workspace. */
+  workspaceId?: string;
+}
+
+function deploySettings(settings: Record<string, unknown> | undefined): DeployApplySettings {
+  if (!settings) return {};
+  const image =
+    typeof settings.image === "string" && settings.image.trim()
+      ? settings.image.trim()
+      : undefined;
+  const workspaceId =
+    (typeof settings.workspace_id === "string" && settings.workspace_id.trim()) ||
+    (typeof settings.workspaceId === "string" && settings.workspaceId.trim()) ||
+    undefined;
+  return { image, workspaceId };
 }
 
 export interface DeployApplyResult {
@@ -129,7 +149,8 @@ function errorMessage(err: unknown): string {
 export async function deployRailgateRelay(
   relayToken: string,
   projectName: string,
-  ui: Ui
+  ui: Ui,
+  settings: DeployApplySettings = {}
 ): Promise<DeployedRelay> {
   const opts = gqlOpts(ui, true);
 
@@ -138,6 +159,21 @@ export async function deployRailgateRelay(
   const config = injectVariables(RAILGATE_TEMPLATE_CONFIG as TemplateConfig, {
     RAILGATE_TOKEN: relayToken,
   });
+  const serviceConfig = Object.values(config.services ?? {})[0];
+  if (serviceConfig) {
+    // The template's service domain targets 8080 (and custom domains use the
+    // same port). The distroless image defaults to PORT=3000, so pin PORT here;
+    // otherwise a Railway-injected PORT=8080/3000 mismatch produces a 502.
+    serviceConfig.variables ??= {};
+    serviceConfig.variables.PORT = { isOptional: false, value: "8080" };
+    // Volumes mount root-owned; run as root so SQLite history stays durable.
+    serviceConfig.variables.RAILWAY_RUN_UID = { isOptional: false, value: "0" };
+    if (settings.image) {
+      // Pin an older/newer relay image (used by live upgrade tests and
+      // reproducible installs). This replaces the template repo source.
+      serviceConfig.source = { image: settings.image };
+    }
+  }
 
   ui.progress("Looking up your Railway workspace");
   const { me } = await gql<MeResult>(
@@ -145,7 +181,12 @@ export async function deployRailgateRelay(
     {},
     opts
   );
-  const workspaceId = me.workspaces[0]?.id;
+  const workspaceId = settings.workspaceId ?? me.workspaces[0]?.id;
+  if (settings.workspaceId && !me.workspaces.some((w) => w.id === settings.workspaceId)) {
+    throw new Error(
+      `Railway workspace ${settings.workspaceId} is not visible to this token`
+    );
+  }
   if (!workspaceId) {
     throw new Error(
       "Your Railway account doesn't appear to belong to any workspace. Create one at https://railway.com first."
@@ -250,7 +291,12 @@ export async function deployApply(
     (typeof params.name === "string" && params.name.trim()) ||
     `railgate-${randomBytes(3).toString("hex")}`;
 
-  const deployed = await deployRailgateRelay(token, projectName, ui);
+  const deployed = await deployRailgateRelay(
+    token,
+    projectName,
+    ui,
+    deploySettings(params.settings)
+  );
   return {
     relay: {
       url: deployed.httpUrl,

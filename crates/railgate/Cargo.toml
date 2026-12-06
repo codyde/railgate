@@ -48,6 +48,8 @@ self-replace = "1"
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+futures.workspace = true
+tokio-tungstenite.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true

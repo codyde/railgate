@@ -1,0 +1,86 @@
+name: live-e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_version:
+        description: Relay image version to deploy first
+        required: false
+        default: 0.7.0-alpha.3
+      to_version:
+        description: Relay image version to upgrade to
+        required: false
+        default: 0.7.0-alpha.4
+  schedule:
+    # Nightly at 07:17 UTC (off the hour to avoid the release stampede).
+    - cron: "17 7 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  railway:
+    name: real Railway lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RAILGATE_E2E_FROM_VERSION: ${{ github.event.inputs.from_version || '0.7.0-alpha.3' }}
+      RAILGATE_E2E_TO_VERSION: ${{ github.event.inputs.to_version || '0.7.0-alpha.4' }}
+      RAILGATE_RAILWAY_WORKSPACE: ef713e4f-b0af-4e96-aa9d-7e26a438e93c
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for RAILWAY_API_TOKEN
+        id: token
+        env:
+          TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=live-e2e skipped::RAILWAY_API_TOKEN is not configured; skipping the real Railway suite."
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.token.outputs.present == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.token.outputs.present == 'true'
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Railway CLI
+        if: steps.token.outputs.present == 'true'
+        run: npm install -g @railway/cli@5.77.2
+
+      - name: Build Railway plugin
+        if: steps.token.outputs.present == 'true'
+        run: |
+          npm ci
+          npm run build --workspace=@railgate/railway
+
+      - name: Build CLI
+        if: steps.token.outputs.present == 'true'
+        run: cargo build -p railgate
+
+      - name: Run live Railway suite
+        if: steps.token.outputs.present == 'true'
+        env:
+          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+          RAILGATE_LIVE: "1"
+          RAILGATE_BIN: target/debug/railgate
+          RAILGATE_PLUGIN_DIR: ${{ github.workspace }}/plugins/railway/dist
+        run: |
+          set -o pipefail
+          cargo test -p railgate --test live_railway -- --nocapture 2>&1 \
+            | tee live-e2e.txt
+
+      - name: Upload transcript
+        if: always() && steps.token.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-e2e-transcript
+          path: live-e2e.txt
+          if-no-files-found: ignore

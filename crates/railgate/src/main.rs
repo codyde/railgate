@@ -171,6 +171,18 @@ enum Command {
         /// Config entry name for this relay (alias: global --relay-name)
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+        /// Railway project name (default: railgate)
+        #[arg(long, value_name = "NAME")]
+        project_name: Option<String>,
+        /// Railway workspace id (or RAILGATE_RAILWAY_WORKSPACE)
+        #[arg(long, value_name = "ID")]
+        workspace: Option<String>,
+        /// Pin the relay image for provider deploys
+        #[arg(long, value_name = "IMAGE")]
+        image: Option<String>,
+        /// Non-interactive setup
+        #[arg(long)]
+        yes: bool,
     },
 
     /// Manage provider credentials through a plugin
@@ -227,7 +239,11 @@ enum Command {
     },
 
     /// Clear saved config (optionally destroying the relay deployment)
-    Reset,
+    Reset {
+        /// Do not ask for confirmation; destroy provider-managed relays
+        #[arg(long)]
+        yes: bool,
+    },
 
     /// Hidden: inspect the resolved config
     #[command(hide = true)]
@@ -647,6 +663,10 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             manual,
             provider,
             name,
+            project_name,
+            workspace,
+            image,
+            yes,
         } => {
             setup::run(
                 setup::SetupOptions {
@@ -654,6 +674,10 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
                     provider,
                     name,
                     relay_name: relay_name.clone(),
+                    project_name,
+                    workspace,
+                    image,
+                    yes,
                 },
                 style,
             )
@@ -729,8 +753,8 @@ async fn dispatch(cli: Cli, style: Style) -> Result<i32> {
             )
             .await
         }
-        Command::Reset => {
-            reset::run(style).await?;
+        Command::Reset { yes } => {
+            reset::run(style, yes).await?;
             Ok(0)
         }
         Command::Config { command } => {

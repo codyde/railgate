@@ -1992,6 +1992,7 @@ dependencies = [
  "clap",
  "cliclack",
  "flate2",
+ "futures",
  "http",
  "http-body-util",
  "hyper",
@@ -2013,6 +2014,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "zip",
 ]
 
