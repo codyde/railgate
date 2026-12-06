@@ -259,9 +259,20 @@ export async function loginWithBrowser(
  * login. Background operations must never do that: they throw
  * NotAuthenticatedError so the host can tell the user to log in.
  */
+/**
+ * A Railway API token from the environment (account or workspace token) takes
+ * precedence over the browser OAuth session, for CI and unattended runs.
+ */
+function envToken(): string | undefined {
+  const token = process.env.RAILWAY_API_TOKEN?.trim();
+  return token ? token : undefined;
+}
+
 export async function getAccessToken(
   opts: LoginOptions = {}
 ): Promise<string> {
+  const fromEnv = envToken();
+  if (fromEnv) return fromEnv;
   const interactive = opts.interactive ?? true;
   const existing = loadRailwayAuth();
 
@@ -308,6 +319,8 @@ export async function getAccessToken(
 
 /** Throw -32001 unless a credentials file exists. */
 export function assertStoredAuth(): RailwayAuth {
+  const fromEnv = envToken();
+  if (fromEnv) return { accessToken: fromEnv, expiresAt: Number.MAX_SAFE_INTEGER };
   const existing = loadRailwayAuth();
   if (!existing) throw new NotAuthenticatedError();
   return existing;
@@ -320,6 +333,8 @@ export function assertStoredAuth(): RailwayAuth {
 export async function refreshOrRelogin(
   opts: LoginOptions = {}
 ): Promise<string> {
+  // An env token can't be refreshed; a 401 with it is a real auth failure.
+  if (envToken()) throw new NotAuthenticatedError("RAILWAY_API_TOKEN was rejected by Railway");
   const interactive = opts.interactive ?? true;
   const existing = loadRailwayAuth();
   if (existing?.refreshToken) {

@@ -298,37 +298,107 @@ describe("deploy/upgrade", () => {
     serviceDomain: "relay.up.railway.app",
   };
 
-  it("sets the source image, then creates a new deployment", async () => {
-    const calls: Array<{ query: string; variables: any }> = [];
+  /** Answer the reconcile query with the given runtime, everything else with success. */
+  function stubRailway(
+    calls: Array<{ query: string; variables: any }>,
+    runtime: { ports: number[]; variables: Record<string, string>; volume: boolean }
+  ) {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (_input: any, init?: any): Promise<Response> => {
         const body = JSON.parse(init.body);
         calls.push({ query: body.query, variables: body.variables });
+        if (body.query.includes("domains(")) {
+          return jsonResponse({
+            data: {
+              domains: {
+                serviceDomains: runtime.ports.map((targetPort) => ({ targetPort })),
+                customDomains: [],
+              },
+              variables: runtime.variables,
+              project: {
+                volumes: {
+                  edges: runtime.volume
+                    ? [{ node: { volumeInstances: { edges: [{ node: { serviceId: "svc1", environmentId: "env1" } }] } } }]
+                    : [],
+                },
+              },
+            },
+          });
+        }
         return jsonResponse({
-          data: { serviceInstanceUpdate: true, serviceInstanceDeployV2: "dep2" },
+          data: { serviceInstanceUpdate: true, serviceInstanceDeployV2: "dep2", variableCollectionUpsert: true },
         });
       })
     );
+  }
+
+  it("sets the source image, then creates a new deployment", async () => {
+    const calls: Array<{ query: string; variables: any }> = [];
+    stubRailway(calls, { ports: [8080], variables: {}, volume: false });
     const ui = new FakeUi();
     await deployUpgrade(ref, ui, {
       version: "9.9.9",
       image: "ghcr.io/codyde/railgate-relay:9.9.9",
     });
 
-    expect(calls).toHaveLength(2);
-    expect(calls[0].query).toContain("serviceInstanceUpdate");
-    expect(calls[0].variables).toEqual({
+    expect(calls).toHaveLength(3);
+    expect(calls[0].query).toContain("domains(");
+    expect(calls[1].query).toContain("serviceInstanceUpdate");
+    expect(calls[1].variables).toEqual({
       serviceId: "svc1",
       environmentId: "env1",
       input: { source: { image: "ghcr.io/codyde/railgate-relay:9.9.9" } },
     });
-    expect(calls[1].query).toContain("serviceInstanceDeployV2");
-    expect(calls[1].variables).toEqual({
+    expect(calls[2].query).toContain("serviceInstanceDeployV2");
+    expect(calls[2].variables).toEqual({
       serviceId: "svc1",
       environmentId: "env1",
     });
     expect(ui.logs.some((entry) => entry.message.includes("9.9.9"))).toBe(true);
+  });
+
+  it("pins PORT to a non-default domain port and runs as root with a volume", async () => {
+    const calls: Array<{ query: string; variables: any }> = [];
+    stubRailway(calls, { ports: [3000], variables: {}, volume: true });
+    await deployUpgrade(ref, new FakeUi(), { image: "ghcr.io/codyde/railgate-relay:9.9.9" });
+
+    const upsert = calls.find((c) => c.query.includes("variableCollectionUpsert"));
+    expect(upsert?.variables.input).toMatchObject({
+      serviceId: "svc1",
+      variables: { PORT: "3000", RAILWAY_RUN_UID: "0" },
+      skipDeploys: true,
+    });
+    // Variables are written before the image switch so the new deployment sees them.
+    expect(calls.indexOf(upsert!)).toBeLessThan(
+      calls.findIndex((c) => c.query.includes("serviceInstanceUpdate"))
+    );
+  });
+
+  it("leaves PORT and RAILWAY_RUN_UID alone when already set or not needed", async () => {
+    const calls: Array<{ query: string; variables: any }> = [];
+    stubRailway(calls, { ports: [3000], variables: { PORT: "3000", RAILWAY_RUN_UID: "0" }, volume: true });
+    await deployUpgrade(ref, new FakeUi(), { image: "ghcr.io/codyde/railgate-relay:9.9.9" });
+    expect(calls.some((c) => c.query.includes("variableCollectionUpsert"))).toBe(false);
+  });
+
+  it("uses RAILWAY_API_TOKEN from the environment without a stored session", async () => {
+    fs.rmSync(railwayAuthPath());
+    process.env.RAILWAY_API_TOKEN = "env-token";
+    const auth: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: any, init?: any): Promise<Response> => {
+        auth.push(init.headers.Authorization ?? init.headers.authorization);
+        return jsonResponse({ data: { serviceInstanceRedeploy: true } });
+      })
+    );
+    try {
+      await deployUpgrade(ref, new FakeUi());
+    } finally {
+      delete process.env.RAILWAY_API_TOKEN;
+    }
+    expect(auth).toEqual(["Bearer env-token"]);
   });
 
   it("keeps redeploy behavior when no image is supplied", async () => {

@@ -90,6 +90,17 @@ pub fn current_version() -> Result<Version> {
     Version::parse(env!("CARGO_PKG_VERSION")).context("crate version is not semver")
 }
 
+/// The relay's version from whoami. Relays before 0.7 (Node, protocol 2) don't
+/// report one; they are treated as 0.6.0 so `upgrade` replaces them.
+fn relay_version(whoami: &crate::relay_http::Whoami) -> Option<String> {
+    whoami
+        .version
+        .clone()
+        .or_else(|| whoami.is_v2_only().then(|| LEGACY_RELAY_VERSION.to_owned()))
+}
+
+const LEGACY_RELAY_VERSION: &str = "0.6.0";
+
 pub fn parse_version(raw: &str) -> Result<Version> {
     Version::parse(raw.trim().trim_start_matches('v'))
         .with_context(|| format!("invalid version {raw:?}"))
@@ -685,7 +696,8 @@ async fn upgrade_relays(
                 continue;
             }
         };
-        let Some(version_text) = whoami.version.as_deref() else {
+        let version_text = relay_version(&whoami);
+        let Some(version_text) = version_text.as_deref() else {
             print_warning(style, &format!("relay {name}: whoami has no version"));
             continue;
         };
@@ -841,7 +853,7 @@ async fn check(
                     let client = RelayHttp::new(&url.http_url, relay.token.as_deref())
                         .map_err(anyhow::Error::msg)?;
                     match client.whoami(Duration::from_secs(5)).await {
-                        Ok(whoami) => match whoami.version.as_deref() {
+                        Ok(whoami) => match relay_version(&whoami).as_deref() {
                             Some(text) => match parse_version(text) {
                                 Ok(version) if version < *target => {
                                     upgradable = true;
@@ -1057,6 +1069,23 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.version, "9.9.9");
         assert_eq!(manifest.assets["x86_64-unknown-linux-musl"].sha256, "abc");
+    }
+
+    #[test]
+    fn legacy_relays_without_version_are_treated_as_0_6() {
+        let whoami =
+            |json: &str| -> crate::relay_http::Whoami { serde_json::from_str(json).unwrap() };
+        // What a Node 0.6 relay actually returns.
+        let legacy = whoami(
+            r#"{"ok":true,"baseDomain":"x","protocol":"https","protocolVersion":2,"openMode":false}"#,
+        );
+        assert_eq!(relay_version(&legacy).as_deref(), Some("0.6.0"));
+        let current = whoami(
+            r#"{"ok":true,"protocolVersion":3,"protocolVersions":[3],"version":"0.7.0-alpha.4"}"#,
+        );
+        assert_eq!(relay_version(&current).as_deref(), Some("0.7.0-alpha.4"));
+        let v3_unversioned = whoami(r#"{"ok":true,"protocolVersion":3,"protocolVersions":[3]}"#);
+        assert_eq!(relay_version(&v3_unversioned), None);
     }
 
     #[test]

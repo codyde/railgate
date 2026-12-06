@@ -596,12 +596,95 @@ export interface DeployUpgradeOptions {
  * but does not start a deployment; `serviceInstanceDeployV2` creates the new
  * deployment that pulls it. `serviceInstanceRedeploy` replays the old snapshot.
  */
+/**
+ * Make an existing service safe to run the distroless relay image:
+ * - Railway injects PORT=8080 unless PORT is set, so a domain routed to another
+ *   port (relays deployed before 0.7 used 3000) would 502 — pin PORT to it.
+ * - Volumes mount root-owned and the image runs as uid 65532, so SQLite history
+ *   would silently fall back to memory — run as root when a volume is attached.
+ * Returns the variables it set. Uses skipDeploys; the caller deploys after.
+ */
+export async function reconcileRelayRuntime(
+  ref: ProviderRef,
+  ui: Ui
+): Promise<Record<string, string>> {
+  const data = await gql<{
+    domains: {
+      serviceDomains: Array<{ targetPort: number | null }>;
+      customDomains: Array<{ targetPort: number | null }>;
+    };
+    variables: Record<string, string>;
+    project: {
+      volumes: {
+        edges: Array<{
+          node: {
+            volumeInstances: {
+              edges: Array<{ node: { serviceId: string; environmentId: string } }>;
+            };
+          };
+        }>;
+      };
+    };
+  }>(
+    `query ($projectId: String!, $environmentId: String!, $serviceId: String!) {
+      domains(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId) {
+        serviceDomains { targetPort }
+        customDomains { targetPort }
+      }
+      variables(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId)
+      project(id: $projectId) {
+        volumes { edges { node { volumeInstances { edges { node { serviceId environmentId } } } } } }
+      }
+    }`,
+    { projectId: ref.projectId, environmentId: ref.environmentId, serviceId: ref.serviceId },
+    gqlOpts(ui, false)
+  );
+
+  const set: Record<string, string> = {};
+  const ports = new Set(
+    [...data.domains.serviceDomains, ...data.domains.customDomains]
+      .map((d) => d.targetPort)
+      .filter((p): p is number => typeof p === "number")
+  );
+  if (!data.variables.PORT && ports.size === 1) {
+    const [port] = [...ports];
+    if (port !== RELAY_TARGET_PORT) set.PORT = String(port);
+  }
+  const hasVolume = data.project.volumes.edges.some((v) =>
+    v.node.volumeInstances.edges.some(
+      (i) => i.node.serviceId === ref.serviceId && i.node.environmentId === ref.environmentId
+    )
+  );
+  if (hasVolume && !data.variables.RAILWAY_RUN_UID) set.RAILWAY_RUN_UID = "0";
+
+  if (Object.keys(set).length > 0) {
+    ui.log("info", `Setting ${Object.entries(set).map(([k, v]) => `${k}=${v}`).join(", ")}`);
+    await gql<{ variableCollectionUpsert: boolean }>(
+      `mutation ($input: VariableCollectionUpsertInput!) {
+        variableCollectionUpsert(input: $input)
+      }`,
+      {
+        input: {
+          projectId: ref.projectId,
+          environmentId: ref.environmentId,
+          serviceId: ref.serviceId,
+          variables: set,
+          skipDeploys: true,
+        },
+      },
+      gqlOpts(ui, false)
+    );
+  }
+  return set;
+}
+
 export async function deployUpgrade(
   ref: ProviderRef,
   ui: Ui,
   options: DeployUpgradeOptions = {}
 ): Promise<void> {
   if (options.image) {
+    await reconcileRelayRuntime(ref, ui);
     const label = options.version ? ` ${options.version}` : "";
     ui.log("info", `Setting relay image${label}: ${options.image}`);
     await gql<{ serviceInstanceUpdate: boolean }>(
