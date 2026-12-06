@@ -70,3 +70,16 @@ Railway token.
 `from_version`/`to_version` inputs. It skips with a notice when the
 `RAILWAY_API_TOKEN` repository secret is absent. The transcript is uploaded as
 the `live-e2e-transcript` artifact.
+
+## Known flakiness
+
+Observed while hardening the suite (2026-12-05):
+
+- **Redeploy race (fixed).** Changing relay variables used to start two
+  deployments, and health checks passed against the old one. The suite now
+  upserts with `skipDeploys`, starts exactly one deployment, and waits until it
+  is the only live deployment (`wait_sole_deployment`), also after `upgrade`.
+- **Fresh-domain 404 (mitigated, not root-caused).** Once in four runs, a
+  brand-new `*.up.railway.app` domain answered 200 and then 404 on the next
+  request. Likely edge propagation; readiness now requires five consecutive
+  successes. Failures print status, `server` header and body.

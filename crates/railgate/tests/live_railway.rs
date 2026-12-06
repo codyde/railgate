@@ -297,6 +297,86 @@ async fn gql(token: &str, query: &str, variables: Value) -> Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("Railway GraphQL returned no data"))
 }
 
+/// Wait until `deployment_id` is SUCCESS and no other deployment of the
+/// service is still serving or starting.
+async fn wait_sole_deployment(
+    token: &str,
+    service_id: &str,
+    environment_id: &str,
+    deployment_id: &str,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        let data = gql(
+            token,
+            "query($s:String!,$e:String!){ deployments(first:10, input:{serviceId:$s, environmentId:$e}){ edges{ node{ id status } } } }",
+            json!({ "s": service_id, "e": environment_id }),
+        )
+        .await?;
+        let deployments: Vec<(String, String)> = data["deployments"]["edges"]
+            .as_array()
+            .map(|edges| {
+                edges
+                    .iter()
+                    .map(|e| {
+                        (
+                            e["node"]["id"].as_str().unwrap_or("").to_owned(),
+                            e["node"]["status"].as_str().unwrap_or("").to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ours = deployments
+            .iter()
+            .find(|(id, _)| id == deployment_id)
+            .map(|(_, s)| s.as_str());
+        if matches!(ours, Some("FAILED" | "CRASHED")) {
+            bail!("relay redeploy {deployment_id} ended {}", ours.unwrap());
+        }
+        let others_live = deployments.iter().any(|(id, status)| {
+            id != deployment_id
+                && matches!(
+                    status.as_str(),
+                    "SUCCESS"
+                        | "DEPLOYING"
+                        | "BUILDING"
+                        | "INITIALIZING"
+                        | "WAITING"
+                        | "QUEUED"
+                        | "REMOVING"
+                )
+        });
+        if ours == Some("SUCCESS") && !others_live {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            bail!("relay redeploy did not settle: {deployments:?}");
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// GET `url` and fail with status, server header and body if it isn't `expected`.
+async fn expect_status(client: &reqwest::Client, url: &str, expected: u16) -> Result<()> {
+    let response = client.get(url).send().await?;
+    let status = response.status().as_u16();
+    if status == expected {
+        return Ok(());
+    }
+    let server = response
+        .headers()
+        .get("server")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_owned();
+    let body = response.text().await.unwrap_or_default();
+    bail!(
+        "GET {url}: expected {expected}, got {status} (server: {server}): {}",
+        body.chars().take(300).collect::<String>()
+    )
+}
+
 async fn wait_health(base: &str, token: &str, expected: &str) -> Result<Value> {
     let client = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(300);
@@ -523,12 +603,22 @@ async fn live_railway_end_to_end() -> Result<()> {
             "variables": {
                 "RAILGATE_TCP_PORTS": "20000-20010",
                 "RAILGATE_CONNECT_ALLOW": "*.railway.internal:*"
-            }
+            },
+            // Without this the upsert starts its own deployment, racing ours.
+            "skipDeploys": true
         }
     })).await?;
-    gql(&token, "mutation($serviceId: String!, $environmentId: String!){ serviceInstanceDeployV2(serviceId:$serviceId, environmentId:$environmentId) }", json!({
+    let deployed = gql(&token, "mutation($serviceId: String!, $environmentId: String!){ serviceInstanceDeployV2(serviceId:$serviceId, environmentId:$environmentId) }", json!({
         "serviceId": service_id, "environmentId": environment_id
     })).await?;
+    let deployment_id = deployed["serviceInstanceDeployV2"]
+        .as_str()
+        .context("serviceInstanceDeployV2 returned no deployment id")?
+        .to_owned();
+    // The old deployment reports the same version, so health alone can't tell
+    // them apart: wait until ours is live and every other one is gone, or the
+    // tunnel tests race Railway's switchover.
+    wait_sole_deployment(&token, &service_id, &environment_id, &deployment_id).await?;
     wait_health(&base, relay_token, &from_version).await?;
     log("relay env applied (TCP ports, connect allow)");
 
@@ -560,54 +650,44 @@ async fn live_railway_end_to_end() -> Result<()> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    // A brand-new Railway domain can answer from one edge node and 404 from
+    // another for a short while; require a run of successes, not just one.
     let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        if client
+    let mut streak = 0;
+    while streak < 5 {
+        let ok = client
             .get(format!("{path_base}/"))
             .send()
             .await
             .map(|r| r.status().is_success())
-            .unwrap_or(false)
-        {
-            break;
-        }
+            .unwrap_or(false);
+        streak = if ok { streak + 1 } else { 0 };
         if Instant::now() > deadline {
-            bail!("HTTP tunnel did not come up");
+            bail!("HTTP tunnel did not become consistently reachable");
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(if ok { 300 } else { 500 })).await;
     }
     log("HTTP tunnel active");
 
-    assert_eq!(
-        client.get(format!("{path_base}/")).send().await?.status(),
-        200
-    );
-    assert_eq!(
-        client
-            .get(format!("{path_base}/redirect"))
-            .send()
-            .await?
-            .status(),
-        302
-    );
-    assert_eq!(
-        client
-            .get(format!("{path_base}/missing"))
-            .send()
-            .await?
-            .status(),
-        404
-    );
+    expect_status(&client, &format!("{path_base}/"), 200).await?;
+    expect_status(&client, &format!("{path_base}/redirect"), 302).await?;
+    expect_status(&client, &format!("{path_base}/missing"), 404).await?;
     let payload: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let expected = hex(&Sha256::digest(&payload));
-    let response: Value = client
+    let upload = client
         .post(format!("{path_base}/upload"))
         .body(payload)
         .send()
-        .await?
-        .json()
         .await?;
-    assert_eq!(response["size"], 5 * 1024 * 1024);
+    let status = upload.status();
+    let text = upload.text().await?;
+    let response: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    assert_eq!(
+        response["size"],
+        5 * 1024 * 1024,
+        "5 MiB upload returned {status}: {}",
+        text.chars().take(300).collect::<String>()
+    );
     assert_eq!(response["sha256"], expected);
     let ws_target = format!(
         "wss://{}/_t/{subdomain}/ws",
@@ -781,6 +861,18 @@ async fn live_railway_end_to_end() -> Result<()> {
         start.elapsed().as_secs()
     ));
     wait_health(&base, relay_token, &to_version).await?;
+    // The new version answering doesn't mean the old deployment stopped
+    // taking traffic; wait for the switchover before testing tunnels again.
+    let latest = gql(
+        &token,
+        "query($s:String!,$e:String!){ deployments(first:1, input:{serviceId:$s, environmentId:$e}){ edges{ node{ id } } } }",
+        json!({ "s": service_id, "e": environment_id }),
+    )
+    .await?["deployments"]["edges"][0]["node"]["id"]
+        .as_str()
+        .context("no deployment after upgrade")?
+        .to_owned();
+    wait_sole_deployment(&token, &service_id, &environment_id, &latest).await?;
     log(&format!("relay reports {to_version}"));
 
     // Tunnel still works and durable history survived the upgrade.
